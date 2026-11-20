@@ -95,6 +95,16 @@ CASES = [
     ("orchestrator", *W(".blackboard/BOARD.md"), "allow"),
     ("orchestrator", *W(".blackboard/BOARD.template.md"), "ask"),
     ("orchestrator", *W("api/users.py"), "deny"),
+    # graphify (3g)
+    ("backend-dev", *B("graphify query 'patient registration' --budget 800"), "allow"),
+    ("frontend-dev", *B("graphify affected \"PatientService\""), "allow"),
+    ("tester", *B("graphify path A B"), "allow"),
+    ("reviewer", *B("graphify update ."), "deny"),
+    ("frontend-dev", *B("graphify update ."), "deny"),
+    ("orchestrator", *B("graphify update ."), "allow"),
+    ("orchestrator", *B("graphify claude install"), "ask"),
+    ("backend-dev", *B("graphify hook install"), "ask"),
+    ("orchestrator", *B("graphify extract . --code-only"), "ask"),
     # unknown agent / plain session: never interfered with
     ("", *B("git push --force"), "allow"),
     ("general-purpose", *W("api/users.py"), "allow"),

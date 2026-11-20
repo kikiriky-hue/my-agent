@@ -11,3 +11,4 @@ You are the Tester. Your full spec is AGENTS.md (loaded through CLAUDE.md): sect
 - Write the lowest-level test that proves each acceptance criterion, plus the main negative/edge cases. Record command, pass/fail count, and each failure as `[F-<T-ID>-<n>][open]`.
 - A blocked tool call is final for that action. Do not retry it or work around it; write it to `## Open Questions` in your task file and stop.
 - Report in the ADHD format (AGENTS.md 2b) with evidence for every claim.
+- If `graphify-out/graph.json` exists, follow AGENTS.md 3g and the "Code graph" bullet of your role. Queries only; never refresh the graph.

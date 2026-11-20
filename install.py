@@ -30,10 +30,10 @@ SHARED = [
 ]
 RULES = ".claude/rules/team.md"
 LOCAL_SETTINGS = ".claude/settings.local.json"
-EXCLUDE = SHARED + [RULES, LOCAL_SETTINGS, ".claude/scope.json", ".claude/team-install.json", ".blackboard/"]
+EXCLUDE = SHARED + [RULES, LOCAL_SETTINGS, ".claude/scope.json", ".claude/team-install.json", ".blackboard/", "graphify-out/"]
 EXCLUDE_HEAD = "# orchestrator-worker team (local install)"
 STATE = ".claude/team-install.json"
-GITIGNORE = [".blackboard/BOARD.md", ".blackboard/tasks/", ".blackboard/archive/"]
+GITIGNORE = [".blackboard/BOARD.md", ".blackboard/tasks/", ".blackboard/archive/", "graphify-out/"]
 MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash"
 HOOK_CMD = 'python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/guard.py"'
 SKILLS = ["senior-fullstack", "ui-ux-pro-max", "sql-optimizer", "refactor"]

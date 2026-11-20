@@ -74,6 +74,8 @@ def bash_check(role, cmd):
         deny(role, "only the Reviewer posts PR reviews and comments (3c)")
     if has(r"search\.py[^|;&]*--force"):
         deny(role, "ui-ux-pro-max --force is never allowed")
+    if has(r"\bgraphify\s+(update|watch|cluster-only|label)\b") and role != "orchestrator":
+        deny(role, "only the Orchestrator refreshes the code graph (3g); run read-only graphify queries")
 
     if role == "reviewer":
         if (has(r"\bgit\s+(add|commit|apply|am|merge|cherry-pick|stash|switch|checkout|reset|restore|mv|pull)\b")
@@ -102,6 +104,9 @@ def bash_check(role, cmd):
     if has(r"\b(alembic\s+(upgrade|downgrade|revision)|prisma\s+migrate|knex\s+migrate|rails\s+db:(migrate|rollback)"
            r"|flyway\s+migrate|manage\.py\s+(migrate|makemigrations))\b"):
         ask("schema / migration commands need your approval (Hard Rules)")
+    if has(r"\bgraphify\s+(install|uninstall|extract|add|clone|global|merge-graphs|hook)\b"
+           r"|\bgraphify\s+\w+\s+(install|uninstall)\b"):
+        ask("graphify install / hook / extract / add edit files or call an LLM and need your approval (3g)")
     if has(r"project_scaffolder\.py") or has(r"search\.py[^|;&]*--persist"):
         ask("scaffolding / --persist create files outside your scope and need your approval")
 

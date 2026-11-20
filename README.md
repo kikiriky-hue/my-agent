@@ -135,6 +135,20 @@ Maximum of **3 rounds** per task (review + test combined). Round 4 sets the task
 - The fixing role only touches the conflict hunks in its own files, keeps both sides' intent, and runs its tests. Then the Tester re-runs the tests and the Reviewer re-reviews only the resolution diff.
 - `git reset --hard`, `git checkout -- <file>`, and `git push --force` are never used to make a conflict disappear.
 
+### Code graph (graphify, optional)
+
+When `graphify-out/graph.json` exists, every role queries it read-only (`query`, `explain`, `path`, `affected`) and logs one line per use. It is a hint, never evidence. Only the Orchestrator refreshes it (`graphify update .`). Each role has one rule:
+
+| Role | Uses the graph to |
+|---|---|
+| Orchestrator | find the impact of the goal before splitting it, order tasks that reach the same file |
+| Front-end | list consumers of a shared component or prop before changing it, find a component to reuse |
+| Back-end | list callers of a service or DTO before changing it, trace a request through the layers |
+| Reviewer | check the blast radius of each changed symbol and cite `file:line` for what breaks |
+| Tester | pick the regression tests that reach the changed code |
+
+The guard denies `graphify update` for the workers and asks before `graphify extract`, `install`, `hook`, or `add`. Build the graph once without an LLM: `graphify extract . --code-only`. `graphify-out/` is git-ignored (or hidden with `--local`).
+
 ### PR Review (after a PR is opened)
 
 Once a PR exists, the Reviewer reads it with `gh pr diff` and **always** runs `security-review` on it. PR findings use IDs like `[R-PR12-1]`.
@@ -225,7 +239,7 @@ The team files are the same in every project. The only project-specific file is 
 4. Check your global gitignore with `git check-ignore -v CLAUDE.md` inside a project. If it ignores `CLAUDE.md`, commit it with `git add -f CLAUDE.md`, or teammates will not get it.
 
 **Prepare per project**
-1. Run `python3 /path/to/my-agent/install.py /path/to/project` (add `--dry-run` first to see the plan). It copies the team files, merges `.gitignore`, `CLAUDE.md`, and the hook in `.claude/settings.json`, and never overwrites your files. A file that already exists and differs, such as your own `AGENTS.md`, is reported as `CONFLICT` and left alone.
+1. Run `python3 /path/to/my-agent/install.py /path/to/project` (add `--dry-run` first to see the plan). It copies the team files, merges `.gitignore` (blackboard + `graphify-out/`), `CLAUDE.md`, and the hook in `.claude/settings.json`, and never overwrites your files. A file that already exists and differs, such as your own `AGENTS.md`, is reported as `CONFLICT` and left alone.
 2. Fill `.claude/scope.json`: `frontend_dirs`, `backend_dirs`, `test_dirs`, `migration_dirs`, and the `commands` (tests, lint, build). `base_branch` is detected. The installer lists directories it recognizes. Backend-only project: leave `frontend_dirs` empty. An unfilled scope blocks the workers.
 3. Commit the new files on a feature branch, including `.claude/team-install.json`, and open a PR as usual.
 4. Start `claude --agent orchestrator` in the project and trust the folder when asked.

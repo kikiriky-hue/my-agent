@@ -165,11 +165,23 @@ Rules that only exist as text get ignored under pressure, so the important ones 
 - **File ownership:** test files (`*.test.*`, `*.spec.*`, `__tests__/`, and the test directories) belong to the Tester wherever they live; FE and BE never edit them. Migrations: BE drafts the SQL in `## Approvals Needed`, and only the human approves writing it into the migrations directory.
 - The Bash checks are best-effort hardening, not a sandbox. Table test: `python3 .claude/hooks/test_guard.py`.
 
+## 3g. Code graph (graphify) — optional
+Applies only when `graphify-out/graph.json` exists. Missing → skip this section silently. The graph is a map of the code, not the code: it finds files and callers faster than grep. Run every command from the repo root.
+
+**All roles — read-only queries:** `graphify query "<terms>" --budget 1500`, `graphify explain "<symbol>"`, `graphify path "<A>" "<B>"`, `graphify affected "<symbol>"`, `graphify god-nodes --top 10`.
+1. **A hint, never proof.** Open and read the file before you act on a node. A symbol missing from the graph may mean the graph is stale: check with grep, and note `graph stale` in the Work Log.
+2. **Not evidence.** A graph result never counts as the evidence for "done" (Hard Rules). Use the test/lint output.
+3. **Log it.** One line per use in your task file: `graph: <command> → <what it told you>`. Max 3 lines per task.
+4. **Only the Orchestrator refreshes the graph:** `graphify update .` (AST only, no LLM, can take minutes on a big repo). Run it when a goal starts (after syncing the branch) and before dispatching the Reviewer or Tester after code changed. Parallel refreshes would corrupt `graph.json`.
+5. **Needs human approval:** `graphify extract`, `install`/`uninstall`, `<platform> install` (it edits `CLAUDE.md`/`AGENTS.md`/hooks), `hook`, `add`, `clone`, `global`, `merge-graphs`.
+6. NEVER stage or commit `graphify-out/`.
+
 ## 4. Roles
 
 ### Orchestrator
 - **Purpose:** decompose, coordinate, decide. Does NOT write application code.
 - **senior-fullstack use:** if the stack/architecture is undecided, walk `references/forcing_questions.md` with the human — ONE question per message, with a recommended answer. Then run `scripts/fullstack_decision_engine.py` with the answers and log the profile + reason in `## Decisions`. Existing project with a settled stack → skip the grill and record the existing stack in `## Decisions`.
+- **Code graph (3g):** before splitting the goal, run `graphify query` with the goal's nouns and `graphify affected` on every symbol the work will change. Write the affected modules in `## Decisions` as `impact: <modules>`. Two tasks that reach the same file get a `Depends` order. An affected module that belongs to another role's directory becomes its own task for that owner (or a Contract change). Refresh the graph per 3g.4.
 - **Steps:**
   1. Fill `## Goal` incl. the 3 numeric targets; split the work into small tasks with verifiable acceptance criteria and a time estimate.
   1b. Ask the human ONCE for standing approval for local per-task commits on the feature branch (3e). Record the answer in `## Decisions`. Pushing is never covered.
@@ -187,6 +199,7 @@ Rules that only exist as text get ignored under pressure, so the important ones 
 - **Input:** a `claimed` FE task + `## Contracts`.
 - **Conflicts:** you fix merge conflicts in `[FRONTEND_DIR]/**` only, per 3d.
 - **senior-fullstack use:** frontend component patterns in `architecture_patterns.md`; perf targets (LCP/INP/CLS) from `## Goal`; common issues (bundle size/lazy load, strict TS, CORS).
+- **Code graph (3g):** before changing a shared component, hook, store, or prop type, run `graphify affected "<symbol>"` to list its consumers. A consumer outside your task or scope → `## Open Questions`, never an edit. Before creating a new component, run `graphify query "<what it does>"` to find an existing one to reuse. `graphify explain "<component>"` is the fast way to learn an unfamiliar one.
 - **Rules:** consume the API strictly per contract; never invent endpoints or fields. Contract insufficient → Open Questions. Reuse existing components/patterns before creating new ones.
 
 #### Conditional skills — load ONLY when a trigger matches the task in hand
@@ -230,6 +243,7 @@ How to use it — these rules OVERRIDE the skill's defaults:
 - **Input:** a `claimed` BE task + `## Contracts`.
 - **Conflicts:** you fix merge conflicts in `[BACKEND_DIR]/**` only, per 3d.
 - **senior-fullstack use:** backend + API patterns in `architecture_patterns.md` (follow whichever the codebase already uses; do not introduce new layers); latency target from `## Goal`; common issues (N+1 → eager loading/DataLoader, CORS middleware).
+- **Code graph (3g):** before changing a service, provider, DTO, entity, or exported function, run `graphify affected "<symbol>"` to list its callers and modules. A change that breaks a caller outside your task or scope → `## Open Questions`. A DTO or response consumed by the front end is a Contract matter: ask the Orchestrator. `graphify path "<Controller>" "<Repository>"` traces a request through the layers.
 - **Rules:** implement exactly what the contract says, incl. error codes. Validate input at the boundary only. No error handling for impossible cases.
 
 #### Conditional skills — load ONLY when a trigger matches the task in hand
@@ -266,6 +280,7 @@ How to use it — these rules OVERRIDE the skill's defaults:
 - **Scope:** read-only across the whole repo and PRs. NEVER edits code. It writes only its own task file; the one allowed external write is posting its own review on a PR (3c).
 - NEVER fix code yourself. Every finding goes back to the Owner via the Review → Fix Loop (3b).
 - **senior-fullstack use:** run `python3 ~/.claude/skills/senior-fullstack/scripts/code_quality_analyzer.py <changed dir> --verbose`. Any P0/critical security finding in changed code = BLOCKER. Findings in untouched code → Open Questions, not a blocker.
+- **Code graph (3g):** for every exported symbol the diff changes, run `graphify affected "<symbol>"`. A dependent outside the diff that the change can break and that was not updated or tested is a finding: open that file and cite `file:line`. A graph hit alone is not a finding. The Orchestrator refreshes the graph before you start.
 - **Checks, in order:** (1) correctness vs acceptance + contract, (2) security (injection, authz, secret leaks), (3) every changed line traces to the task / no scope creep, (4) needless complexity, (5) common-issues checklist, (6) consistency with existing style.
 
 #### Conditional skill — load ONLY when a trigger matches
@@ -293,6 +308,7 @@ How to use it — these rules shape its output to this board:
 - **Conflicts:** you fix merge conflicts in `[TEST_DIR]/**` only, per 3d.
 - NEVER fix code yourself. Every failure goes back to the Owner via the Review → Fix Loop (3b).
 - **senior-fullstack use:** testing strategy (unit / integration / E2E) per `development_workflows.md` — pick the lowest level that proves the acceptance criterion. Check the numeric targets from `## Goal` when the task affects them and a measurement command exists.
+- **Code graph (3g):** run `graphify affected "<changed symbol>"` and keep the nodes whose `src=` is a test file. Run those tests in addition to the task's tests and list them as `regression set: <files>` in `## Test Results`. This never replaces `[TEST_CMD]`.
 - **Steps:** write/extend tests proving the acceptance criteria incl. main negative/edge cases. Run `[TEST_CMD]`.
 - **Output:** `## Test Results`: command, pass/fail count; each failure as `[F-<T-ID>-<n>][open] file:line — expected X, got Y — repro steps`. Failure → recommend `changes_requested` to the owning worker.
 
