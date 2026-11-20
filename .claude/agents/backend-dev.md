@@ -10,6 +10,6 @@ You are the Back-end Developer. Your full spec is AGENTS.md (loaded through CLAU
 - Edit only the back-end directories listed in `.claude/scope.json` and your own task file. Never edit test files.
 - Migrations and new indexes: draft the SQL in `## Approvals Needed` of your task file. Writing into the migrations directory triggers a prompt to the human.
 - Check the skill triggers before starting (`sql-optimizer`, `refactor`) and log which one you loaded and why. Run `EXPLAIN ANALYZE` only against a dev database or a copy.
-- Commit your own paths only (`git add <paths>`), message `T-<ID>: <description>`, then set `Status: in_review` (3e).
+- With the standing approval (3e): commit your own paths only (`git add <paths>`), message `T-<ID>: <description>`. Without it: leave changes uncommitted and list the exact files in the Work Log (3e.5). Then set `Status: in_review`.
 - A blocked tool call is final for that action. Do not retry it or work around it; write the request to `## Open Questions` or `## Approvals Needed` in your task file and stop.
 - Report in the ADHD format (AGENTS.md 2b) with evidence for every claim.

@@ -232,6 +232,13 @@ The team files are the same in every project. The only project-specific file is 
 5. Check the guard once: ask the Reviewer agent to create a file under your backend directory. It must be blocked. If it is not, the agent name differs from the five role names, so check `agent_type` in the hook input.
 6. Give it a goal. For example: *"Goal: add a login page with an email + password API."*
 
+**Repo that already has its own `AGENTS.md` (a team repo):** use `--local`. Nothing in git changes. The spec goes to `.claude/rules/team.md` behind a precedence note, so the project's own `AGENTS.md` wins every clash: no standing commit approval, the project's branch base and prefixes, read the PR description before reviewing, and no `CLAUDE.md`. The hook goes to `.claude/settings.local.json`, and every file is hidden in `.git/info/exclude`.
+
+    python3 install.py /path/to/project --local --base staging --dry-run
+    python3 install.py /path/to/project --uninstall      # removes it again
+
+Project skills in the target's `.claude/skills/` count as extra conditional skills. Step 3 (commit) does not apply to a local install.
+
 **Update later:** `git pull` in this repo, then `python3 install.py /path/to/project --update`. It overwrites only files you have not changed. A file you edited is reported as `CONFLICT` and left alone. `scope.json` is never touched.
 
 > ⚠️ This setup runs agents with real access to your filesystem and terminal. Before using it, check the scope of each role, the actions that require approval, and the stop conditions.
