@@ -131,7 +131,32 @@ def main():
         if got != "deny":
             bad += 1
             print("FAIL placeholder scope should deny, got", got)
-    total = len(CASES) + 1
+        # blackboard kept outside the repo (scope.blackboard_dir)
+        with tempfile.TemporaryDirectory() as team:
+            team = os.path.realpath(team)
+            bb = os.path.join(team, "blackboard")
+            with open(os.path.join(project, ".claude", "scope.json"), "w") as f:
+                json.dump(dict(SCOPE, blackboard_dir=bb), f)
+            ext = [
+                ("orchestrator", *W(bb + "/BOARD.md"), "allow"),
+                ("orchestrator", *W(bb + "/tasks/T-01.md"), "allow"),
+                ("orchestrator", *W(bb + "/BOARD.template.md"), "ask"),
+                ("backend-dev", *W(bb + "/tasks/T-01.md"), "allow"),
+                ("reviewer", *W(bb + "/tasks/T-01.md"), "allow"),
+                ("backend-dev", *W(bb + "/BOARD.md"), "deny"),
+                ("frontend-dev", *W(bb + "/archive/old.md"), "deny"),
+                ("backend-dev", *W(team + "/elsewhere.md"), "deny"),
+                ("reviewer", *B("echo x >> " + bb + "/tasks/T-01.md"), "allow"),
+                ("reviewer", *B("echo x > " + bb + "/BOARD.md"), "deny"),
+                ("orchestrator", *W("api/users.py"), "deny"),
+            ]
+            for role, tool, tin, want in ext:
+                got = run(project, role, tool, tin)
+                if got != want:
+                    bad += 1
+                    print("FAIL ext %-14s %-5s want=%-5s got=%-5s %s" % (role, tool, want, got, json.dumps(tin)[:90]))
+            nxt = len(ext)
+    total = len(CASES) + 1 + nxt
     print("%d/%d passed" % (total - bad, total))
     sys.exit(1 if bad else 0)
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install or update the orchestrator-worker team in another project.
 
-    python3 install.py /path/to/project [--update] [--dry-run] [--base BRANCH] [--local | --uninstall]
+    python3 install.py /path/to/project [--update] [--dry-run] [--base BRANCH] [--local [--team-dir DIR] | --uninstall]
 
 Copies the team files that sit next to this script into the project. It never overwrites a
 file you changed and never touches .claude/scope.json once that exists. A hash of every file
@@ -11,6 +11,9 @@ Exit code 1 means at least one CONFLICT needs a manual merge.
 --local is for a project that already has its own AGENTS.md (a team repo). Nothing in git changes:
 the spec goes to .claude/rules/team.md behind the project's own rules, the hook goes to
 .claude/settings.local.json, no CLAUDE.md is made, and every file is hidden in .git/info/exclude.
+--team-dir DIR (with --local) keeps the blackboard and the graphify output in DIR instead of the
+repo: DIR/blackboard and DIR/graphify-out. The guard hook allows that blackboard, GRAPHIFY_OUT points
+graphify there, and DIR is added to the permitted directories in .claude/settings.local.json.
 --uninstall removes a --local install (files you edited, scope.json and the board are kept).
 """
 import argparse
@@ -55,17 +58,36 @@ def read(rel):
         return f.read()
 
 
-def desired(local):
-    """{path in the project: file text}. --local keeps the spec out of AGENTS.md and CLAUDE.md."""
+def desired(local, team=None):
+    """{path in the project: file text}. --local keeps the spec out of AGENTS.md and CLAUDE.md.
+    With a team dir the blackboard templates go there (absolute keys) and paths in the text follow."""
+    bb = os.path.join(team, "blackboard") if team else None
+    gr = os.path.join(team, "graphify-out") if team else None
+
+    def paths(text):
+        if team:
+            text = text.replace(".blackboard/", bb + "/").replace("graphify-out/", gr + "/")
+        return text
+
     out = {}
     for rel in SHARED:
         text = read(rel)
-        if local and rel.startswith(".claude/agents/"):
+        key = rel
+        if rel.startswith(".blackboard/"):
+            key = os.path.join(bb, rel[len(".blackboard/"):]) if team else rel
+        elif local and rel.startswith(".claude/agents/"):
             text = text.replace("AGENTS.md (loaded through CLAUDE.md)", "`.claude/rules/team.md` (read it first, then the project's AGENTS.md files)")
             text = text.replace("(AGENTS.md 2b)", "(team.md 2b)").replace("from AGENTS.md 2b", "from team.md 2b")
-        out[rel] = text
+            text = paths(text)
+        out[key] = text
     if local:
-        out[RULES] = read("overlay/precedence.md") + read("AGENTS.md")
+        note = ""
+        if team:
+            note = ("6. **Blackboard and code graph live outside the repo** (`%s`). Every path in this file is absolute. "
+                    "`GRAPHIFY_OUT` is set, so graphify commands need no `--graph` flag.\n" % team)
+        pre = read("overlay/precedence.md")
+        pre = pre.replace("\n---\n", note + "\n---\n", 1) if note else pre
+        out[RULES] = paths(pre + read("AGENTS.md"))
     else:
         out["AGENTS.md"] = read("AGENTS.md")
     return out
@@ -90,6 +112,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="show what would happen, write nothing")
     ap.add_argument("--base", help="base branch (default: detected from origin, else main)")
     ap.add_argument("--local", action="store_true", help="install without touching tracked files (for repos with their own AGENTS.md)")
+    ap.add_argument("--team-dir", help="with --local: keep blackboard + graphify-out in this directory, outside the repo")
     ap.add_argument("--uninstall", action="store_true", help="remove a --local install")
     a = ap.parse_args()
     proj = os.path.abspath(os.path.expanduser(a.project))
@@ -123,14 +146,20 @@ def main():
     if a.uninstall:
         uninstall(proj, state, dry, say)
         return
-    local = a.local or state.get("mode") == "local"
+    local = a.local or a.team_dir is not None or state.get("mode") == "local"
+    team = os.path.abspath(os.path.expanduser(a.team_dir)) if a.team_dir else state.get("team_dir")
+    if team and os.path.realpath(team).startswith(os.path.realpath(proj) + os.sep):
+        sys.exit("--team-dir must be outside the project")
     if local:
         state["mode"] = "local"
+        if team:
+            state["team_dir"] = team
         if not os.path.isdir(os.path.join(proj, ".git")):
             sys.exit("--local needs a git repository (it hides the files in .git/info/exclude)")
     conflicts = 0
 
-    for rel, text in desired(local).items():
+    want_files = desired(local, team)
+    for rel, text in want_files.items():
         dst = os.path.join(proj, rel)
         want = digest(text)
         if not os.path.exists(dst):
@@ -154,8 +183,23 @@ def main():
             extra = "  The team files refer to AGENTS.md sections: append ours to yours." if rel == "AGENTS.md" else ""
             say("CONFLICT", "%s  exists and differs. Merge by hand.%s" % (rel, extra))
 
+    for rel in sorted(set(state["files"]) - set(want_files)):
+        dst = os.path.join(proj, rel)
+        if os.path.exists(dst) and sha(dst) == state["files"][rel]:
+            if not dry:
+                os.remove(dst)
+                try:
+                    os.rmdir(os.path.dirname(dst))
+                except OSError:
+                    pass
+            say("removed", "%s  (no longer managed)" % rel)
+        elif os.path.exists(dst):
+            say("kept", "%s  (no longer managed, you edited it)" % rel)
+        if not dry:
+            del state["files"][rel]
+
     if local:
-        exclude_lines(proj, dry, say)
+        exclude_lines(proj, dry, say, team)
     else:
         # .gitignore: add the three blackboard lines
         gi = os.path.join(proj, ".gitignore")
@@ -187,20 +231,45 @@ def main():
         conflicts += 1
         say("CONFLICT", srel + " is not valid JSON; add the guard hook by hand (see this repo's .claude/settings.json)")
     else:
+        changed = False
         pre = settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
         if any(h.get("command") == HOOK_CMD for e in pre for h in e.get("hooks", [])):
             say("ok", srel)
         else:
             pre.append({"matcher": MATCHER, "hooks": [{"type": "command", "command": HOOK_CMD}]})
-            write(srel, json.dumps(settings, indent=2) + "\n")
             say("merged", srel + " (+guard hook)")
+            changed = True
+        if local and team:
+            env = settings.setdefault("env", {})
+            dirs_ = settings.setdefault("permissions", {}).setdefault("additionalDirectories", [])
+            if env.get("GRAPHIFY_OUT") != os.path.join(team, "graphify-out") or team not in dirs_:
+                env["GRAPHIFY_OUT"] = os.path.join(team, "graphify-out")
+                if team not in dirs_:
+                    dirs_.append(team)
+                say("merged", srel + " (+GRAPHIFY_OUT, +additionalDirectories)")
+                changed = True
+        if changed:
+            write(srel, json.dumps(settings, indent=2) + "\n")
 
     # .claude/scope.json: create once, never overwrite
     scp = os.path.join(proj, ".claude", "scope.json")
     if os.path.exists(scp):
-        say("kept", ".claude/scope.json")
+        if team:
+            scope = json.load(open(scp))
+            if scope.get("blackboard_dir") != os.path.join(team, "blackboard"):
+                scope["blackboard_dir"] = os.path.join(team, "blackboard")
+                scope["graph_dir"] = os.path.join(team, "graphify-out")
+                write(".claude/scope.json", json.dumps(scope, indent=2) + "\n")
+                say("merged", ".claude/scope.json (+blackboard_dir, graph_dir)")
+            else:
+                say("kept", ".claude/scope.json")
+        else:
+            say("kept", ".claude/scope.json")
     else:
         scope = json.loads(read(".claude/scope.json"))
+        if team:
+            scope["blackboard_dir"] = os.path.join(team, "blackboard")
+            scope["graph_dir"] = os.path.join(team, "graphify-out")
         scope["base_branch"] = a.base or detect_base(proj)
         write(".claude/scope.json", json.dumps(scope, indent=2) + "\n")
         say("created", ".claude/scope.json (base_branch=%s)" % scope["base_branch"])
@@ -226,19 +295,24 @@ def exclude_path(proj):
     return p if os.path.isabs(p) else os.path.join(proj, p)
 
 
-def exclude_lines(proj, dry, say):
+def exclude_lines(proj, dry, say, team=None):
     path = exclude_path(proj)
     old = open(path).read() if os.path.exists(path) else ""
-    missing = [l for l in EXCLUDE if l not in old.splitlines()]
-    if not missing:
+    inside = {".blackboard/", "graphify-out/"}
+    want = [l for l in EXCLUDE if not (team and l in inside)]
+    have = old.splitlines()
+    missing = [l for l in want if l not in have]
+    stale = [l for l in have if team and l in inside]
+    if not missing and not stale:
         say("ok", ".git/info/exclude")
         return
     if not dry:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        head = "" if EXCLUDE_HEAD in old.splitlines() else EXCLUDE_HEAD + "\n"
+        keep = [l for l in have if l not in stale]
+        head = [] if EXCLUDE_HEAD in keep else [EXCLUDE_HEAD]
         with open(path, "w") as f:
-            f.write(old + ("" if old.endswith("\n") or not old else "\n") + head + "\n".join(missing) + "\n")
-    say("merged", ".git/info/exclude (+%d lines)" % len(missing))
+            f.write("\n".join(keep + head + missing) + "\n")
+    say("merged", ".git/info/exclude (+%d, -%d lines)" % (len(missing), len(stale)))
 
 
 def uninstall(proj, state, dry, say):
@@ -257,21 +331,34 @@ def uninstall(proj, state, dry, say):
     sp = os.path.join(proj, LOCAL_SETTINGS)
     if os.path.exists(sp):
         settings = json.load(open(sp))
-        pre = settings.get("hooks", {}).get("PreToolUse", [])
-        left = [e for e in pre if not any(h.get("command") == HOOK_CMD for h in e.get("hooks", []))]
-        if len(left) != len(pre):
-            if left:
-                settings["hooks"]["PreToolUse"] = left
-            else:
-                settings["hooks"].pop("PreToolUse")
-                if not settings["hooks"]:
-                    settings.pop("hooks")
+        before = json.dumps(settings, sort_keys=True)
+        hooks = settings.get("hooks", {})
+        pre = [e for e in hooks.get("PreToolUse", []) if not any(h.get("command") == HOOK_CMD for h in e.get("hooks", []))]
+        if pre:
+            hooks["PreToolUse"] = pre
+        else:
+            hooks.pop("PreToolUse", None)
+        if not hooks:
+            settings.pop("hooks", None)
+        env = settings.get("env", {})
+        env.pop("GRAPHIFY_OUT", None)
+        if not env:
+            settings.pop("env", None)
+        perm = settings.get("permissions", {})
+        ad = perm.get("additionalDirectories", [])
+        if state.get("team_dir") in ad:
+            ad.remove(state["team_dir"])
+        if not ad:
+            perm.pop("additionalDirectories", None)
+        if not perm:
+            settings.pop("permissions", None)
+        if json.dumps(settings, sort_keys=True) != before:
             if not dry:
                 if settings:
                     open(sp, "w").write(json.dumps(settings, indent=2) + "\n")
                 else:
                     os.remove(sp)
-            say("removed", "guard hook from " + LOCAL_SETTINGS)
+            say("removed", "team settings from " + LOCAL_SETTINGS)
     path = exclude_path(proj)
     if os.path.exists(path):
         lines = open(path).read().splitlines()
@@ -283,7 +370,7 @@ def uninstall(proj, state, dry, say):
         for rel in (STATE,):
             if os.path.exists(os.path.join(proj, rel)):
                 os.remove(os.path.join(proj, rel))
-    say("kept", ".claude/scope.json and .blackboard/ (yours; delete by hand if unwanted)")
+    say("kept", ".claude/scope.json and the blackboard%s (yours; delete by hand if unwanted)" % (" in " + state["team_dir"] if state.get("team_dir") else ""))
     if dry:
         print("\n(dry run: nothing was removed)")
 

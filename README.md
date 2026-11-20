@@ -249,6 +249,10 @@ The team files are the same in every project. The only project-specific file is 
 **Repo that already has its own `AGENTS.md` (a team repo):** use `--local`. Nothing in git changes. The spec goes to `.claude/rules/team.md` behind a precedence note, so the project's own `AGENTS.md` wins every clash: no standing commit approval, the project's branch base and prefixes, read the PR description before reviewing, and no `CLAUDE.md`. The hook goes to `.claude/settings.local.json`, and every file is hidden in `.git/info/exclude`.
 
     python3 install.py /path/to/project --local --base staging --dry-run
+    python3 install.py /path/to/project --local --team-dir /path/to/_team/project
+
+`--team-dir` also moves the blackboard and the graphify output out of the repo folder into `DIR/blackboard` and `DIR/graphify-out`. The guard accepts that blackboard (`blackboard_dir` in `scope.json`), `GRAPHIFY_OUT` points graphify there, and `DIR` is added to the allowed directories in `.claude/settings.local.json`. Paths in the installed spec become absolute. A project installed earlier is migrated by rerunning the command with `--update`.
+
     python3 install.py /path/to/project --uninstall      # removes it again
 
 Project skills in the target's `.claude/skills/` count as extra conditional skills. Step 3 (commit) does not apply to a local install.

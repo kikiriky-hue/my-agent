@@ -15,7 +15,6 @@ import re
 import sys
 
 ROLES = {"orchestrator", "frontend-dev", "backend-dev", "reviewer", "tester"}
-TASKS = ".blackboard/tasks/"
 STOP = " Do not retry or work around it. Write the request to `## Open Questions` or `## Approvals Needed` in your task file and stop."
 PROTECTED = {"AGENTS.md", "CLAUDE.md", ".gitignore"}
 MANIFESTS = {
@@ -46,7 +45,7 @@ def blank_quotes(cmd):
     return re.sub(pattern, lambda m: " " * len(m.group(0)), cmd, flags=re.S)
 
 
-def bash_check(role, cmd):
+def bash_check(role, cmd, tasks_dir=None, cwd=None):
     plain = blank_quotes(cmd)
 
     def has(p):
@@ -83,9 +82,11 @@ def bash_check(role, cmd):
                 or has(r"(?:^|[|;&(])\s*(?:sudo\s+)?(tee|mv|cp|touch|truncate|patch)\b")):
             deny(role, "the Reviewer is read-only (only its own task file may be written)")
         for target in re.findall(r"(?<![0-9&<>])>>?\s*(?![&>])([^\s;|&)]+)", plain):
-            t = re.sub(r"^\./", "", target)
-            if t != "/dev/null" and not t.startswith(TASKS):
-                deny(role, "the Reviewer may redirect output only into .blackboard/tasks/")
+            if target == "/dev/null":
+                continue
+            full = os.path.realpath(os.path.join(cwd or os.getcwd(), os.path.expanduser(target)))
+            if not (tasks_dir and full.startswith(tasks_dir + os.sep)):
+                deny(role, "the Reviewer may redirect output only into the blackboard tasks/ directory")
 
     if has(r"\bgit\s+push\b[^|;&]*(--force|--force-with-lease|\s-f\b|\s\+)"):
         ask("force-push rewrites remote history and needs your approval")
@@ -146,31 +147,39 @@ def is_infra(rel):
     return any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(base, g) for g in INFRA_GLOBS)
 
 
+def blackboard_dir(project, scope):
+    d = scope.get("blackboard_dir") or ".blackboard"
+    return os.path.realpath(os.path.join(project, os.path.expanduser(d)))
+
+
 def path_check(role, data):
     project = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd())
     ti = data.get("tool_input") or {}
     p = ti.get("file_path") or ti.get("notebook_path")
     if not p:
         return
+    scope = load_scope(project)
+    bb = blackboard_dir(project, scope)
+    ap = os.path.realpath(p if os.path.isabs(p) else os.path.join(data.get("cwd") or project, p))
+    if ap.startswith(bb + os.sep):
+        brel = ap[len(bb) + 1:]
+        if brel.endswith(".template.md"):
+            if role == "orchestrator":
+                ask("editing a blackboard template changes every future goal")
+            deny(role, "blackboard templates are edited by the Orchestrator with approval")
+        if role == "orchestrator" or brel.startswith("tasks" + os.sep):
+            return
+        deny(role, "BOARD.md and archive/ are written by the Orchestrator only")
     rel = rel_path(project, data.get("cwd"), p)
     if rel is None:
         deny(role, "%s is outside the project" % p)
     if rel.startswith(".claude/") or rel in PROTECTED:
         deny(role, "%s is spec/config; only the human edits it" % rel)
-    if rel.startswith(".blackboard/"):
-        if rel.endswith(".template.md"):
-            if role == "orchestrator":
-                ask("editing a blackboard template changes every future goal")
-            deny(role, "blackboard templates are edited by the Orchestrator with approval")
-        if role == "orchestrator" or rel.startswith(TASKS):
-            return
-        deny(role, "BOARD.md and archive/ are written by the Orchestrator only")
     if role == "orchestrator":
         deny(role, "the Orchestrator does not write application code; create a task for a worker")
     if role == "reviewer":
         deny(role, "the Reviewer is read-only; send findings to the Owner via the Fix Loop")
 
-    scope = load_scope(project)
     test = is_test(rel, scope) or under(rel, dirs(scope, "test_dirs"))
     migr = under(rel, dirs(scope, "migration_dirs"))
     if role == "tester":
@@ -207,7 +216,9 @@ def main():
         sys.exit(0)
     tool = data.get("tool_name")
     if tool == "Bash":
-        bash_check(role, (data.get("tool_input") or {}).get("command", ""))
+        project = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd())
+        tasks = os.path.join(blackboard_dir(project, load_scope(project)), "tasks")
+        bash_check(role, (data.get("tool_input") or {}).get("command", ""), tasks, data.get("cwd"))
     elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         path_check(role, data)
     sys.exit(0)
