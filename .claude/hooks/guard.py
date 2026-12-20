@@ -7,12 +7,27 @@ Claude Code sessions are not affected.
   exit 0, JSON      : ask the human
   exit 2, stderr    : deny; the message goes back to the agent
 Bash checks are best-effort hardening, not a sandbox.
+
+Resource limits (AGENTS.md 3h), keys in .claude/scope.json:
+  max_parallel_workers (default 1)   Agent dispatches allowed at once; extra ones are denied
+  heavy_command_lock   (default true) a build/test/typecheck is denied while another one runs
+Background Agent/Bash calls, watch mode, dev servers, nohup and trailing & are always denied.
+
+Board per branch: a {branch} token in blackboard_dir (e.g. DIR/blackboard/{branch}) gives every
+branch, and so every worktree, its own board. Templates stay in the part before the token. Writes
+into another branch's board are denied. On SessionStart / SubagentStart the board path is added to
+the agent's context; `python3 guard.py --board` prints it.
 """
 import fnmatch
+import hashlib
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
+import tempfile
+import time
 
 ROLES = {"orchestrator", "frontend-dev", "backend-dev", "reviewer", "tester"}
 STOP = " Do not retry or work around it. Write the request to `## Open Questions` or `## Approvals Needed` in your task file and stop."
@@ -25,6 +40,17 @@ MANIFESTS = {
 }
 INFRA_GLOBS = [".github/*", ".gitlab-ci.yml", "Jenkinsfile", "Dockerfile*", "docker-compose*",
                ".env*", "*.tf", "k8s/*", "helm/*", "terraform/*"]
+SLOT_TTL = 1800  # seconds; a slot older than this is treated as left over from a crash
+HEAVY = [
+    r"(?:^|[/\s])(?:jest|vitest|pytest|mocha|playwright|cypress|tsc|webpack|rollup|turbo|nx|gradle|gradlew|mvn)(?:\s|$)",
+    r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|test|lint|typecheck|e2e)\b",
+    r"\b(?:next|vite|nuxt|astro)\s+build\b", r"\bgo\s+(?:test|build)\b", r"\bcargo\s+(?:build|test|check)\b",
+    r"\bgraphify\s+update\b", r"\bpython3?\s+-m\s+(?:pytest|unittest|mypy)\b",
+]
+LONG_RUNNING = [
+    r"\s--watch(?:All|man)?\b", r"\bnohup\b", r"(?<![&>])&\s*$", r"\bnodemon\b", r"\bnext\s+dev\b",
+    r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve|watch)\b",
+]
 DEFAULT_TEST_GLOBS = ["*.test.*", "*.spec.*", "test_*.py", "*_test.py", "*_test.go", "*/__tests__/*", "__tests__/*"]
 
 
@@ -45,8 +71,24 @@ def blank_quotes(cmd):
     return re.sub(pattern, lambda m: " " * len(m.group(0)), cmd, flags=re.S)
 
 
-def bash_check(role, cmd, tasks_dir=None, cwd=None):
+def heavy_running():
+    """True if a build/test/typecheck is already running. Looks at the first four words of each process."""
+    try:
+        out = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return False
+    for line in out.splitlines():
+        if "guard.py" in line:
+            continue
+        head = " ".join(line.split()[:4])
+        if any(re.search(p, head) for p in HEAVY):
+            return True
+    return False
+
+
+def bash_check(role, cmd, tasks_dir=None, cwd=None, limits=None):
     plain = blank_quotes(cmd)
+    limits = limits or {}
 
     def has(p):
         return re.search(p, plain, re.I | re.S)
@@ -75,6 +117,14 @@ def bash_check(role, cmd, tasks_dir=None, cwd=None):
         deny(role, "ui-ux-pro-max --force is never allowed")
     if has(r"\bgraphify\s+(update|watch|cluster-only|label)\b") and role != "orchestrator":
         deny(role, "only the Orchestrator refreshes the code graph (3g); run read-only graphify queries")
+
+    if any(has(p) for p in LONG_RUNNING):
+        deny(role, "watch mode, dev servers, nohup and background (&) commands are not allowed; run one-shot commands in the foreground (3h)")
+    if limits.get("heavy_command_lock", True) and any(has(p) for p in HEAVY) and heavy_running():
+        sys.stderr.write("BLOCKED (%s): another build/test/typecheck is already running on this machine (3h). "
+                         "Do not start a second one. Wait for it to finish (run `sleep 30` and retry), "
+                         "or write it to `## Open Questions` and stop.\n" % role)
+        sys.exit(2)
 
     if role == "reviewer":
         if (has(r"\bgit\s+(add|commit|apply|am|merge|cherry-pick|stash|switch|checkout|reset|restore|mv|pull)\b")
@@ -118,12 +168,85 @@ def rel_path(project, cwd, p):
     return None if rel == ".." or rel.startswith("../") else rel
 
 
-def load_scope(project):
+REGISTRY = os.path.expanduser("~/.claude/team/projects.json")  # user install: {git common dir: team dir}
+WORKERS = {"frontend-dev", "backend-dev", "reviewer", "tester"}
+MCP_DENY = {  # tools that would get round a rule (3c, 3h, Hard Rules)
+    "mcp__t3-code__pull_request_merge": "merging a PR is the human's",
+    "mcp__t3-code__pull_request_review": "PR reviews are posted by the Reviewer with gh api as COMMENT only (3c)",
+    "mcp__t3-code__delegate_task": "workers are dispatched one at a time with the Agent tool (3h), not as T3 delegates",
+    "mcp__t3-code__t3_thread_launch": "no extra threads: one worker at a time through the Agent tool (3h)",
+    "mcp__t3-code__create_threads": "no extra threads: one worker at a time through the Agent tool (3h)",
+    "mcp__t3-code__t3_project_delete": "deleting a project needs the human",
+    "mcp__claude-artifacts__delete_artifact": "deleting an artifact needs the human",
+}
+MCP_ASK = {"mcp__t3-code__pull_request_create": "opening a PR needs your approval (Hard Rules)",
+           "mcp__t3-code__pull_request_update": "changing a PR needs your approval (Hard Rules)"}
+_scope_cache = {}
+
+
+shlex_quote = shlex.quote
+
+
+def git(project, *args):
     try:
-        with open(os.path.join(project, ".claude", "scope.json")) as f:
+        r = subprocess.run(["git", "-C", project] + list(args), capture_output=True, text=True, timeout=5)
+    except Exception:
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def team_home(project):
+    """(team dir, worktree root) when the repo is registered in ~/.claude/team/projects.json, else (None, None).
+    Every worktree of a repo shares its git common dir, so all of them are found without files in the repo."""
+    try:
+        with open(REGISTRY) as f:
+            reg = json.load(f)
+    except Exception:
+        return None, None
+    if not reg:
+        return None, None
+    common = git(project, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    team = reg.get(os.path.realpath(common)) if common else None
+    if not team:
+        return None, None
+    top = git(project, "rev-parse", "--show-toplevel") or project
+    return os.path.realpath(os.path.expanduser(team)), os.path.realpath(top)
+
+
+def load_boards(team):
+    try:
+        with open(os.path.join(team, "boards.json")) as f:
             return json.load(f)
     except Exception:
         return {}
+
+
+def board_name(team, top):
+    """A worktree's board: the name given with --name-board, else the worktree folder name."""
+    return load_boards(team).get(top) or os.path.basename(top)
+
+
+def load_scope(project):
+    """.claude/scope.json in the repo (local install), else DIR/scope.json of the registered team dir."""
+    if project in _scope_cache:
+        return _scope_cache[project]
+    scope = {}
+    try:
+        with open(os.path.join(project, ".claude", "scope.json")) as f:
+            scope = json.load(f)
+    except FileNotFoundError:
+        team, top = team_home(project)
+        if team:
+            try:
+                with open(os.path.join(team, "scope.json")) as f:
+                    scope = json.load(f)
+            except Exception:
+                scope = {}
+            scope["_team"], scope["_top"] = team, top
+    except Exception:
+        scope = {}
+    _scope_cache[project] = scope
+    return scope
 
 
 def dirs(scope, key):
@@ -147,9 +270,75 @@ def is_infra(rel):
     return any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(base, g) for g in INFRA_GLOBS)
 
 
-def blackboard_dir(project, scope):
+BRANCH_TOKEN = "{branch}"
+
+
+def branch_slug(project):
+    """Current git branch of the project as a folder name: feature/form-validation -> feature-form-validation."""
+    try:
+        r = subprocess.run(["git", "-C", project, "branch", "--show-current"], capture_output=True, text=True, timeout=5)
+        name = r.stdout.strip()
+    except Exception:
+        name = ""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "detached-head"
+
+
+def board_setting(project, scope):
     d = scope.get("blackboard_dir") or ".blackboard"
-    return os.path.realpath(os.path.join(project, os.path.expanduser(d)))
+    return os.path.join(project, os.path.expanduser(d))
+
+
+def blackboard_dir(project, scope):
+    """The board of this checkout. User install: DIR/blackboard/<board name of this worktree>.
+    A {branch} token in blackboard_dir gives every branch its own board."""
+    if scope.get("_team"):
+        return os.path.realpath(os.path.join(scope["_team"], "blackboard", board_name(scope["_team"], scope["_top"])))
+    d = board_setting(project, scope)
+    if BRANCH_TOKEN in d:
+        d = d.replace(BRANCH_TOKEN, branch_slug(project))
+    return os.path.realpath(d)
+
+
+def blackboard_root(project, scope):
+    """Where the templates live: DIR/blackboard (user install), the part of blackboard_dir before {branch},
+    or the board itself."""
+    if scope.get("_team"):
+        return os.path.realpath(os.path.join(scope["_team"], "blackboard"))
+    d = board_setting(project, scope)
+    if BRANCH_TOKEN in d:
+        d = os.path.dirname(d.split(BRANCH_TOKEN, 1)[0] + "x")
+    return os.path.realpath(d)
+
+
+SPEC = os.path.expanduser("~/.claude/team/team.md")
+ME = os.path.abspath(__file__)
+
+
+def board_context(project, scope, role=None):
+    bb, root = blackboard_dir(project, scope), blackboard_root(project, scope)
+    if scope.get("_team"):
+        name = os.path.basename(bb)
+        where = ("Team board of this worktree: %s (board name `%s`; BOARD.md, tasks/, archive/). Templates "
+                 "BOARD.template.md and TASK.template.md are in %s. Every worktree has its own board; boards of other "
+                 "worktrees are read-only. Team spec: %s (read it first). `python3 %s --board` prints the board."
+                 % (bb, name, root, SPEC, ME))
+        if role and role != "orchestrator":
+            return where
+        if os.path.exists(os.path.join(bb, "BOARD.md")):
+            return (where + " This board has a BOARD.md, so this session is the team's Orchestrator: read the team spec "
+                    "and the role brief %s, then continue from BOARD.md. The guard enforces the Orchestrator scope: "
+                    "write only the board, dispatch only frontend-dev, backend-dev, reviewer and tester, one at a time."
+                    % os.path.expanduser("~/.claude/agents/orchestrator.md"))
+        return (where + " There is no BOARD.md yet, so this is a plain session. To start a team goal here: optionally name "
+                "the board with `python3 %s --name-board <name>` (an existing name continues that board once its old "
+                "worktree is gone), then copy the template to BOARD.md in the board folder. From then on sessions in "
+                "this worktree run as the Orchestrator." % ME)
+    if bb == root:
+        return "Team blackboard: %s (BOARD.md, tasks/, archive/, templates)." % bb
+    return ("Team blackboard for branch %s: %s (BOARD.md, tasks/, archive/). Templates BOARD.template.md and "
+            "TASK.template.md are in %s. Each branch has its own board; boards of other branches are read-only. "
+            "No BOARD.md there yet means this branch starts a new goal from the templates."
+            % (branch_slug(project), bb, root))
 
 
 def path_check(role, data):
@@ -160,17 +349,22 @@ def path_check(role, data):
         return
     scope = load_scope(project)
     bb = blackboard_dir(project, scope)
+    root = blackboard_root(project, scope)
     ap = os.path.realpath(p if os.path.isabs(p) else os.path.join(data.get("cwd") or project, p))
-    if ap.startswith(bb + os.sep):
-        brel = ap[len(bb) + 1:]
-        if brel.endswith(".template.md"):
+    if ap.startswith(root + os.sep):
+        if ap.endswith(".template.md"):
             if role == "orchestrator":
                 ask("editing a blackboard template changes every future goal")
             deny(role, "blackboard templates are edited by the Orchestrator with approval")
+        if not ap.startswith(bb + os.sep):
+            deny(role, "%s belongs to another branch's board; this branch's board is %s" % (ap, bb))
+        brel = ap[len(bb) + 1:]
         if role == "orchestrator" or brel.startswith("tasks" + os.sep):
             return
         deny(role, "BOARD.md and archive/ are written by the Orchestrator only")
     rel = rel_path(project, data.get("cwd"), p)
+    if rel is None and role == "orchestrator" and ap.startswith(os.path.realpath(os.path.expanduser("~/.claude/projects")) + os.sep):
+        return  # the session's own memory
     if rel is None:
         deny(role, "%s is outside the project" % p)
     if rel.startswith(".claude/") or rel in PROTECTED:
@@ -205,20 +399,133 @@ def path_check(role, data):
         ask("CI / infra / env files need your approval")
 
 
+def slot_dir(project):
+    return os.path.join(tempfile.gettempdir(), "team-guard-" + hashlib.sha1(project.encode()).hexdigest()[:12])
+
+
+def worker_start(role, data, project, scope):
+    """Take a slot for one Agent dispatch, or deny when max_parallel_workers are already running."""
+    if (data.get("tool_input") or {}).get("run_in_background"):
+        deny(role, "workers run in the foreground, one at a time; background dispatch is not allowed (3h)")
+    kind = str((data.get("tool_input") or {}).get("subagent_type") or "").lower()
+    if role == "orchestrator" and kind.split(":")[-1].split("/")[-1] not in WORKERS:
+        deny(role, "the Orchestrator dispatches only frontend-dev, backend-dev, reviewer and tester (got %r)" % kind)
+    try:
+        limit = max(1, int(scope.get("max_parallel_workers", 1)))
+    except (TypeError, ValueError):
+        limit = 1
+    d = slot_dir(project)
+    os.makedirs(d, exist_ok=True)
+    me = str(data.get("tool_use_id") or "%s-%s" % (os.getpid(), time.time()))
+    for i in range(limit):
+        path = os.path.join(d, "slot-%d" % i)
+        for _ in range(2):
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(path) > SLOT_TTL:
+                        os.remove(path)
+                        continue
+                except OSError:
+                    continue
+                break
+            with os.fdopen(fd, "w") as f:
+                f.write(me)
+            return
+    sys.stderr.write("BLOCKED (%s): %d worker(s) already running; max_parallel_workers is %d (3h). "
+                     "Dispatch one worker per turn and wait for its result before the next.\n" % (role, limit, limit))
+    sys.exit(2)
+
+
+def worker_done(project, data):
+    d = slot_dir(project)
+    me = str(data.get("tool_use_id") or "")
+    try:
+        names = sorted(os.listdir(d), key=lambda n: os.path.getmtime(os.path.join(d, n)))
+    except OSError:
+        return
+    for n in names:
+        path = os.path.join(d, n)
+        try:
+            if me and open(path).read() == me or not me:
+                os.remove(path)
+                return
+        except OSError:
+            pass
+
+
+def name_board(project, name):
+    """Give this worktree's board a name (DIR/boards.json). A name held by another live worktree is refused."""
+    team, top = team_home(project)
+    if not team:
+        sys.exit("not a registered team repo (see ~/.claude/team/projects.json)")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) or name == "archive":
+        sys.exit("board name: letters, digits, . _ - (not 'archive')")
+    boards = load_boards(team)
+    for wt, n in boards.items():
+        if n == name and wt != top and os.path.isdir(wt):
+            sys.exit("board %s is in use by the worktree %s; pick another name" % (name, wt))
+    boards = {wt: n for wt, n in boards.items() if n != name}  # a dead worktree's claim moves here
+    boards[top] = name
+    tmp = os.path.join(team, ".boards.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(boards, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, os.path.join(team, "boards.json"))
+
+
 def main():
+    if sys.argv[1:2] in (["--board"], ["--name-board"]):
+        project = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+        if sys.argv[1] == "--name-board":
+            name_board(project, sys.argv[2] if len(sys.argv) > 2 else "")
+        print(blackboard_dir(project, load_scope(project)))
+        sys.exit(0)
     try:
         data = json.load(sys.stdin)
     except Exception:
         sys.exit(0)
     kind = (data.get("agent_type") or "").lower()
     role = next((r for r in ROLES if kind == r or kind.endswith(":" + r) or kind.endswith("/" + r)), None)
+    project = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd())
+    event = data.get("hook_event_name")
+    if not kind and os.path.exists(REGISTRY):
+        # main thread of a registered repo: the Orchestrator once this worktree's board has a BOARD.md
+        scope = load_scope(project)
+        if scope.get("_team") and os.path.exists(os.path.join(blackboard_dir(project, scope), "BOARD.md")):
+            role = "orchestrator"
+    if event in ("SessionStart", "SubagentStart"):
+        # tell the agent which board belongs to this checkout
+        scope = load_scope(project)
+        envf = os.environ.get("CLAUDE_ENV_FILE")
+        if event == "SessionStart" and scope.get("_team") and envf:
+            graph = scope.get("graph_dir") or os.path.join(scope["_team"], "graphify-out")
+            with open(envf, "a") as f:
+                f.write("export GRAPHIFY_OUT=%s\n" % shlex_quote(graph))
+        if role or scope.get("_team") or BRANCH_TOKEN in (scope.get("blackboard_dir") or ""):
+            json.dump({"hookSpecificOutput": {"hookEventName": event,
+                                              "additionalContext": board_context(project, scope, role)}}, sys.stdout)
+        sys.exit(0)
     if role is None:
         sys.exit(0)
-    tool = data.get("tool_name")
-    if tool == "Bash":
-        project = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or os.getcwd())
-        tasks = os.path.join(blackboard_dir(project, load_scope(project)), "tasks")
-        bash_check(role, (data.get("tool_input") or {}).get("command", ""), tasks, data.get("cwd"))
+    tool = data.get("tool_name") or ""
+    if tool in MCP_DENY:
+        deny(role, MCP_DENY[tool])
+    if tool in MCP_ASK:
+        ask(MCP_ASK[tool])
+    if tool in ("Agent", "Task"):
+        if data.get("hook_event_name") == "PostToolUse":
+            worker_done(project, data)
+        else:
+            worker_start(role, data, project, load_scope(project))
+    elif tool == "Bash":
+        scope = load_scope(project)
+        ti = data.get("tool_input") or {}
+        if ti.get("run_in_background"):
+            deny(role, "background commands are not allowed; run one-shot commands in the foreground (3h)")
+        tasks = os.path.join(blackboard_dir(project, scope), "tasks")
+        bash_check(role, ti.get("command", ""), tasks, data.get("cwd"), scope)
     elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         path_check(role, data)
     sys.exit(0)

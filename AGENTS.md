@@ -45,6 +45,7 @@ Layout (`BOARD.md`, `tasks/`, `archive/` are git-ignored; only the two templates
 - `BOARD.md` — shared state. ONLY the Orchestrator writes it. Everyone reads it.
 - `tasks/<T-ID>.md` — one file per task, created by the Orchestrator from `TASK.template.md`. Written only by the roles working that task. They run one after another (worker → Reviewer → Tester), so no two agents write the same file. PR reviews use `tasks/PR-<n>.md`; conflict tasks use their own ID.
 - `BOARD.template.md`, `TASK.template.md` — committed templates. New goal → move the old `BOARD.md` and `tasks/` to `archive/<date>-<slug>/`, then copy the templates.
+- **One board per branch** (optional): `blackboard_dir` in `.claude/scope.json` may contain `{branch}` (e.g. `DIR/blackboard/{branch}`). Each branch, and so each worktree, then has its own board; `{branch}` is the git branch with `/` → `-`. The templates stay in the folder before `{branch}`. Work only on your branch's board: writing another branch's board is denied (3f). The path is given at session start and printed by `python3 .claude/hooks/guard.py --board`.
 
 In this file, `## Work Log`, `## Review Findings`, `## Test Results`, `## Assumptions`, `## Open Questions`, and `## Approvals Needed` mean that section **of your task file**. The Orchestrator mirrors every Open Question and Approval into `BOARD.md`, plus every status change into the Tasks table.
 
@@ -158,11 +159,13 @@ Why: the Reviewer needs one task's diff, not the whole working tree, and paralle
 ## 3f. Enforcement (agents + hooks)
 Rules that only exist as text get ignored under pressure, so the important ones are enforced:
 - **Role agents:** `.claude/agents/{orchestrator,frontend-dev,backend-dev,reviewer,tester}.md`. The Orchestrator runs as the main thread (`claude --agent orchestrator`) and can only spawn the four workers. Workers cannot spawn agents.
+- **Models:** the Orchestrator runs on `opus`; every worker (frontend-dev, backend-dev, reviewer, tester) runs on `sonnet`. Set by `model:` in each agent's frontmatter. Changing a model needs human approval.
 - **Guard hook:** `.claude/settings.json` runs `.claude/hooks/guard.py` before every Edit/Write/Bash. It acts only for these five roles. Scope comes from `.claude/scope.json` (fill it in, together with the placeholders in this file). An unconfigured scope blocks the worker.
 - **Denied** (the call fails and the agent is told why): writing outside your scope or into another role's files; the Orchestrator writing application code; the Reviewer writing anything except its task file; `git reset --hard`, `git checkout -- <file>`, `git clean`; `git add -A` / `.` / `-u` and staging `.blackboard/`; `Co-Authored-By` or "Generated with" in a commit, PR, or comment; `gh pr merge`; approving or requesting changes on a PR; a non-Reviewer posting PR reviews; `--force` on ui-ux-pro-max.
 - **Asks the human:** `git push` (also force), `gh pr create`, rebase/amend, deleting files, adding or changing dependencies, migration commands, writing into the migrations directory or a dependency manifest or CI/infra/env file inside your scope, scaffolder, `--persist`.
 - **A blocked call is final for that action.** Do not retry it, rephrase it, or reach the same result another way (for example writing a file through `Bash`). Record it in `## Open Questions` or `## Approvals Needed` and stop.
 - **File ownership:** test files (`*.test.*`, `*.spec.*`, `__tests__/`, and the test directories) belong to the Tester wherever they live; FE and BE never edit them. Migrations: BE drafts the SQL in `## Approvals Needed`, and only the human approves writing it into the migrations directory.
+- **Resource limits (3h) are enforced:** a second concurrent Agent dispatch (`max_parallel_workers` in `scope.json`, default 1), background Agent/Bash calls, watch mode, dev servers, `nohup`, trailing `&`, and a build/test/typecheck started while another is running (`heavy_command_lock`, default true) are denied. The busy-lock message says to wait and retry; the others are final.
 - The Bash checks are best-effort hardening, not a sandbox. Table test: `python3 .claude/hooks/test_guard.py`.
 
 ## 3g. Code graph (graphify) — optional
@@ -176,6 +179,14 @@ Applies only when `graphify-out/graph.json` exists. Missing → skip this sectio
 5. **Needs human approval:** `graphify extract`, `install`/`uninstall`, `<platform> install` (it edits `CLAUDE.md`/`AGENTS.md`/hooks), `hook`, `add`, `clone`, `global`, `merge-graphs`.
 6. NEVER stage or commit `graphify-out/`.
 
+## 3h. Resource limits (keep the laptop responsive)
+Many agents plus parallel test/build/lint runs freeze a laptop. Defaults, in force unless the human raises them for this goal (`max_parallel_workers`, `heavy_command_lock` in `.claude/scope.json`; the guard hook enforces them, 3f):
+1. **One worker subagent at a time.** The Orchestrator dispatches in the foreground, waits for the result, then dispatches the next. Never start a second worker, Reviewer, or Tester while one is running. FE and BE run in parallel only if the human says so for this goal (max 2 workers), and then never together with a build or full test run.
+2. **One heavy command at a time, repo-wide.** Heavy = build, full test suite, e2e, typecheck on the whole repo, `graphify update`, `EXPLAIN ANALYZE`. Run it in the foreground. Never start one while another heavy command is running.
+3. **Smallest run that proves the check.** Run tests for the changed files or package first (`<runner> <path>`); the full `[TEST_CMD]` only once, at the Tester step. No watch mode (`--watch`, `dev` servers left running); no re-running the same full suite "to be sure".
+4. **Cap the runner.** Prefer `nice -n 10 <cmd>` and the runner's worker limit (e.g. `--maxWorkers=2`, `pytest -p no:xdist`, `NODE_OPTIONS=--max-old-space-size=2048`). Stop anything you started in the background before you finish.
+5. **Machine already loaded** (the human reports lag, or the run swaps and slows down)? Stop, finish the current step, write it to `## Open Questions`, and ask. Do not start more work.
+
 ## 4. Roles
 
 ### Orchestrator
@@ -186,7 +197,7 @@ Applies only when `graphify-out/graph.json` exists. Missing → skip this sectio
   1. Fill `## Goal` incl. the 3 numeric targets; split the work into small tasks with verifiable acceptance criteria and a time estimate.
   1b. Ask the human ONCE for standing approval for local per-task commits on the feature branch (3e). Record the answer in `## Decisions`. Pushing is never covered.
   2. Write `## Contracts` BEFORE any FE/BE task starts. Contract changes only via the Orchestrator, logged in `## Decisions`.
-  3. Create `.blackboard/tasks/<T-ID>.md` from `TASK.template.md` for each task, then dispatch workers through subagents, one task per dispatch. Run FE and BE in parallel only when independent.
+  3. Create `.blackboard/tasks/<T-ID>.md` from `TASK.template.md` for each task, then dispatch workers through subagents, one task per dispatch, one worker at a time (3h). Never dispatch in the background.
   4. After submit: Reviewer → any finding → run the Review → Fix Loop (3b) back to the Owner → all findings `[verified]` → Tester → any failure → same loop → all pass → `done`.
   4b. When dispatching a fix, include the skill hint: BE query performance → `sql-optimizer`; UI/UX/a11y → `ui-ux-pro-max`; tangled code → `refactor`. A refactor bigger than the feature → create a separate task for the same role with the description "refactor: <target>".
   5. Answer `## Open Questions` resolvable from the board/code; escalate the rest to the human.

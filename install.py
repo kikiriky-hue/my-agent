@@ -14,7 +14,17 @@ the spec goes to .claude/rules/team.md behind the project's own rules, the hook 
 --team-dir DIR (with --local) keeps the blackboard and the graphify output in DIR instead of the
 repo: DIR/blackboard and DIR/graphify-out. The guard hook allows that blackboard, GRAPHIFY_OUT points
 graphify there, and DIR is added to the permitted directories in .claude/settings.local.json.
+Every branch (so every worktree) gets its own board, DIR/blackboard/<branch>, with the templates in
+DIR/blackboard. --shared-board keeps the old single board DIR/blackboard for all branches.
 --uninstall removes a --local install (files you edited, scope.json and the board are kept).
+
+--user puts the team outside every repo: agents in ~/.claude/agents, guard + spec in ~/.claude/team,
+hooks in ~/.claude/settings.json. Nothing is written into a repo or its worktrees.
+    python3 install.py --user [--update]                          install or update the team for your user
+    python3 install.py --user --register REPO --team-dir DIR      use the team in REPO (all its worktrees)
+    python3 install.py --user --uninstall                         remove it (registry, scope and boards are kept)
+REPO's scope is DIR/scope.json; every worktree gets its own board DIR/blackboard/<worktree folder>, which
+`guard.py --name-board <name>` renames. A session whose board has a BOARD.md runs as the Orchestrator.
 """
 import argparse
 import hashlib
@@ -37,7 +47,9 @@ EXCLUDE = SHARED + [RULES, LOCAL_SETTINGS, ".claude/scope.json", ".claude/team-i
 EXCLUDE_HEAD = "# orchestrator-worker team (local install)"
 STATE = ".claude/team-install.json"
 GITIGNORE = [".blackboard/BOARD.md", ".blackboard/tasks/", ".blackboard/archive/", "graphify-out/"]
-MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash"
+MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|Agent|Task"
+POST_MATCHER = "Agent|Task"
+CONTEXT_EVENTS = ["SessionStart", "SubagentStart"]  # tell each agent which board is this branch's
 HOOK_CMD = 'python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/guard.py"'
 SKILLS = ["senior-fullstack", "ui-ux-pro-max", "sql-optimizer", "refactor"]
 CANDIDATES = {
@@ -58,14 +70,21 @@ def read(rel):
         return f.read()
 
 
-def desired(local, team=None):
+def board_dirs(team, shared=False):
+    """(template folder, board folder as written in scope.json) for a team dir."""
+    root = os.path.join(team, "blackboard")
+    return root, root if shared else os.path.join(root, "{branch}")
+
+
+def desired(local, team=None, shared=False):
     """{path in the project: file text}. --local keeps the spec out of AGENTS.md and CLAUDE.md.
     With a team dir the blackboard templates go there (absolute keys) and paths in the text follow."""
-    bb = os.path.join(team, "blackboard") if team else None
+    root, bb = board_dirs(team, shared) if team else (None, None)
     gr = os.path.join(team, "graphify-out") if team else None
 
     def paths(text):
         if team:
+            text = re.sub(r"\.blackboard/(\*|BOARD|TASK)\.template\.md", lambda m: "%s/%s.template.md" % (root, m.group(1)), text)
             text = text.replace(".blackboard/", bb + "/").replace("graphify-out/", gr + "/")
         return text
 
@@ -74,7 +93,7 @@ def desired(local, team=None):
         text = read(rel)
         key = rel
         if rel.startswith(".blackboard/"):
-            key = os.path.join(bb, rel[len(".blackboard/"):]) if team else rel
+            key = os.path.join(root, rel[len(".blackboard/"):]) if team else rel
         elif local and rel.startswith(".claude/agents/"):
             text = text.replace("AGENTS.md (loaded through CLAUDE.md)", "`.claude/rules/team.md` (read it first, then the project's AGENTS.md files)")
             text = text.replace("(AGENTS.md 2b)", "(team.md 2b)").replace("from AGENTS.md 2b", "from team.md 2b")
@@ -85,6 +104,12 @@ def desired(local, team=None):
         if team:
             note = ("6. **Blackboard and code graph live outside the repo** (`%s`). Every path in this file is absolute. "
                     "`GRAPHIFY_OUT` is set, so graphify commands need no `--graph` flag.\n" % team)
+            if not shared:
+                note += ("7. **One board per branch.** `{branch}` in a path below is the current git branch with every `/` "
+                         "turned into `-` (`feature/form-validation` → `feature-form-validation`). Each worktree works only on "
+                         "its own branch's board; the guard denies writes to another branch's board. The exact folder is given "
+                         "at session start and printed by `python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard.py\" --board`. "
+                         "No `BOARD.md` there yet → start a new goal from the templates in `%s`.\n" % root)
         pre = read("overlay/precedence.md")
         pre = pre.replace("\n---\n", note + "\n---\n", 1) if note else pre
         out[RULES] = paths(pre + read("AGENTS.md"))
@@ -107,14 +132,21 @@ def run(*cmd):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("project")
+    ap.add_argument("project", nargs="?")
     ap.add_argument("--update", action="store_true", help="overwrite managed files you have not changed")
     ap.add_argument("--dry-run", action="store_true", help="show what would happen, write nothing")
     ap.add_argument("--base", help="base branch (default: detected from origin, else main)")
     ap.add_argument("--local", action="store_true", help="install without touching tracked files (for repos with their own AGENTS.md)")
     ap.add_argument("--team-dir", help="with --local: keep blackboard + graphify-out in this directory, outside the repo")
+    ap.add_argument("--shared-board", action="store_true", help="with --team-dir: one board for all branches instead of one per branch")
     ap.add_argument("--uninstall", action="store_true", help="remove a --local install")
+    ap.add_argument("--user", action="store_true", help="install the team for your user, outside every repo")
+    ap.add_argument("--register", help="with --user: a repo that uses the team (with --team-dir)")
     a = ap.parse_args()
+    if a.user:
+        return user_main(a)
+    if not a.project:
+        ap.error("the project path is required (or use --user)")
     proj = os.path.abspath(os.path.expanduser(a.project))
     if not os.path.isdir(proj):
         sys.exit("not a directory: " + proj)
@@ -154,11 +186,16 @@ def main():
         state["mode"] = "local"
         if team:
             state["team_dir"] = team
-        if not os.path.isdir(os.path.join(proj, ".git")):
+            if a.shared_board:
+                state["shared_board"] = True
+            elif a.team_dir:
+                state.pop("shared_board", None)
+        if not os.path.exists(os.path.join(proj, ".git")):
             sys.exit("--local needs a git repository (it hides the files in .git/info/exclude)")
     conflicts = 0
 
-    want_files = desired(local, team)
+    shared = bool(state.get("shared_board"))
+    want_files = desired(local, team, shared)
     for rel, text in want_files.items():
         dst = os.path.join(proj, rel)
         want = digest(text)
@@ -233,12 +270,29 @@ def main():
     else:
         changed = False
         pre = settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
-        if any(h.get("command") == HOOK_CMD for e in pre for h in e.get("hooks", [])):
+        ours = [e for e in pre if any(h.get("command") == HOOK_CMD for h in e.get("hooks", []))]
+        if ours and all(e.get("matcher") == MATCHER for e in ours):
             say("ok", srel)
+        elif ours:
+            for e in ours:
+                e["matcher"] = MATCHER
+            say("merged", srel + " (guard hook now also covers Agent dispatch)")
+            changed = True
         else:
             pre.append({"matcher": MATCHER, "hooks": [{"type": "command", "command": HOOK_CMD}]})
             say("merged", srel + " (+guard hook)")
             changed = True
+        post = settings["hooks"].setdefault("PostToolUse", [])
+        if not any(h.get("command") == HOOK_CMD for e in post for h in e.get("hooks", [])):
+            post.append({"matcher": POST_MATCHER, "hooks": [{"type": "command", "command": HOOK_CMD}]})
+            say("merged", srel + " (+worker slot release hook)")
+            changed = True
+        for ev in CONTEXT_EVENTS:
+            lst = settings["hooks"].setdefault(ev, [])
+            if not any(h.get("command") == HOOK_CMD for e in lst for h in e.get("hooks", [])):
+                lst.append({"hooks": [{"type": "command", "command": HOOK_CMD}]})
+                say("merged", srel + " (+%s board hook)" % ev)
+                changed = True
         if local and team:
             env = settings.setdefault("env", {})
             dirs_ = settings.setdefault("permissions", {}).setdefault("additionalDirectories", [])
@@ -256,11 +310,16 @@ def main():
     if os.path.exists(scp):
         if team:
             scope = json.load(open(scp))
-            if scope.get("blackboard_dir") != os.path.join(team, "blackboard"):
-                scope["blackboard_dir"] = os.path.join(team, "blackboard")
+            root, bb = board_dirs(team, shared)
+            if scope.get("blackboard_dir") != bb:
+                was = scope.get("blackboard_dir")
+                scope["blackboard_dir"] = bb
                 scope["graph_dir"] = os.path.join(team, "graphify-out")
                 write(".claude/scope.json", json.dumps(scope, indent=2) + "\n")
-                say("merged", ".claude/scope.json (+blackboard_dir, graph_dir)")
+                say("merged", ".claude/scope.json (blackboard_dir=%s, graph_dir)" % bb)
+                if was == root and bb != root and os.path.exists(os.path.join(root, "BOARD.md")):
+                    say("NOTE", "%s/BOARD.md is the old shared board. Move it (and its tasks/) into "
+                                "%s/<branch>/ for the branch it belongs to; the guard no longer lets agents write it." % (root, root))
             else:
                 say("kept", ".claude/scope.json")
         else:
@@ -268,7 +327,7 @@ def main():
     else:
         scope = json.loads(read(".claude/scope.json"))
         if team:
-            scope["blackboard_dir"] = os.path.join(team, "blackboard")
+            scope["blackboard_dir"] = board_dirs(team, shared)[1]
             scope["graph_dir"] = os.path.join(team, "graphify-out")
         scope["base_branch"] = a.base or detect_base(proj)
         write(".claude/scope.json", json.dumps(scope, indent=2) + "\n")
@@ -338,6 +397,12 @@ def uninstall(proj, state, dry, say):
             hooks["PreToolUse"] = pre
         else:
             hooks.pop("PreToolUse", None)
+        for ev in ["PostToolUse"] + CONTEXT_EVENTS:
+            keep = [e for e in hooks.get(ev, []) if not any(h.get("command") == HOOK_CMD for h in e.get("hooks", []))]
+            if keep:
+                hooks[ev] = keep
+            else:
+                hooks.pop(ev, None)
         if not hooks:
             settings.pop("hooks", None)
         env = settings.get("env", {})
@@ -403,7 +468,7 @@ def preflight(proj, local=False):
     for s in SKILLS:
         have = os.path.isdir(os.path.expanduser("~/.claude/skills/" + s))
         line(have, "skill %s %s" % (s, "installed" if have else "missing in ~/.claude/skills (will be skipped, noted in Open Questions)"))
-    if os.path.isdir(os.path.join(proj, ".git")):
+    if os.path.exists(os.path.join(proj, ".git")):
         r = None if local else run("git", "-C", proj, "check-ignore", "-v", "CLAUDE.md")
         if local:
             line(True, "local install: no CLAUDE.md, nothing to commit")
@@ -413,6 +478,188 @@ def preflight(proj, local=False):
             line(True, "CLAUDE.md is not git-ignored")
     else:
         line(False, "target is not a git repository")
+
+
+
+# ---------------------------------------------------------------- --user: the team outside every repo
+UHOME = os.path.expanduser("~/.claude")
+UTEAM = os.path.join(UHOME, "team")
+USTATE = os.path.join(UTEAM, "install.json")
+UHOOK = 'python3 "$HOME/.claude/team/guard.py"'
+UMATCHER = MATCHER + "|mcp__t3-code__.*|mcp__claude-artifacts__delete_artifact"
+UNOTE = ("6. **Nothing of the team is in the repo.** The board, the templates and the code graph live in the team dir "
+         "registered for this repo in `~/.claude/team/projects.json`. In this file `<board>` is this worktree's board "
+         "folder (given at session start; `python3 ~/.claude/team/guard.py --board` prints it), `<templates>` the folder "
+         "with BOARD.template.md and TASK.template.md, `<graph>` the code-graph folder (`GRAPHIFY_OUT` is set, so graphify "
+         "needs no flag), and `<team dir>/scope.json` the scope. Every worktree has its own board; "
+         "`python3 ~/.claude/team/guard.py --name-board <name>` names it, and a name held by a removed worktree continues "
+         "that board. The main thread is the Orchestrator once `<board>/BOARD.md` exists; without it the session is a "
+         "plain one.\n")
+
+
+def user_text(text):
+    """Team text with the paths of a user install."""
+    text = text.replace("AGENTS.md (loaded through CLAUDE.md)",
+                        "`~/.claude/team/team.md` (read it first, then the project's AGENTS.md files)")
+    text = re.sub(r"\bAGENTS\.md (\d)", r"team.md \1", text)
+    text = re.sub(r"\.blackboard/(\*|BOARD|TASK)\.template\.md", r"<templates>/\1.template.md", text)
+    text = text.replace(".blackboard/", "<board>/").replace("graphify-out/", "<graph>/")
+    text = text.replace(".claude/hooks/", "~/.claude/team/").replace("`.claude/settings.json`", "`~/.claude/settings.json`")
+    text = text.replace("`.claude/scope.json`", "`<team dir>/scope.json`").replace("`.claude/agents/{", "`~/.claude/agents/{")
+    return text
+
+
+def user_files():
+    """{absolute path: text} of a user install."""
+    out = {}
+    for rel in SHARED:
+        if rel.startswith(".claude/agents/"):
+            out[os.path.join(UHOME, "agents", os.path.basename(rel))] = user_text(read(rel))
+        elif rel.startswith(".claude/hooks/"):
+            out[os.path.join(UTEAM, os.path.basename(rel))] = read(rel)
+    pre = read("overlay/precedence.md")
+    pre = pre.replace("It lives in `.claude/rules/team.md` and is not committed.",
+                      "It lives in `~/.claude/team/team.md`, outside the repo.")
+    pre = pre.replace("4. **No `CLAUDE.md`.** Never create `CLAUDE.md` or `CLAUDE.local.md`. This file loads through `.claude/rules/`.",
+                      "4. **Nothing in the repo.** Never create `CLAUDE.md`, `CLAUDE.local.md` or team files in the repo. "
+                      "The guard points every session to this file at start.")
+    pre = pre.replace("\n---\n", UNOTE + "\n---\n", 1)
+    out[os.path.join(UTEAM, "team.md")] = user_text(pre + read("AGENTS.md"))
+    return out
+
+
+def user_main(a):
+    dry = a.dry_run
+
+    def say(tag, text):
+        print("%-9s %s" % (tag, text))
+
+    def put(path, data):
+        if not dry:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(data)
+            if path.endswith(".py"):
+                os.chmod(path, 0o755)
+
+    try:
+        state = json.load(open(USTATE))
+    except Exception:
+        state = {"files": {}}
+    sp = os.path.join(UHOME, "settings.json")
+    settings = json.load(open(sp)) if os.path.exists(sp) else {}
+    before = json.dumps(settings, sort_keys=True)
+
+    if a.uninstall:
+        for path, h in sorted(state["files"].items()):
+            if os.path.exists(path) and sha(path) == h:
+                if not dry:
+                    os.remove(path)
+                say("removed", path)
+            elif os.path.exists(path):
+                say("kept", path + "  (you edited it)")
+        hooks = settings.get("hooks", {})
+        for ev in list(hooks):
+            hooks[ev] = [e for e in hooks[ev] if not any(x.get("command") == UHOOK for x in e.get("hooks", []))]
+            if not hooks[ev]:
+                hooks.pop(ev)
+        if not hooks:
+            settings.pop("hooks", None)
+        if json.dumps(settings, sort_keys=True) != before:
+            put(sp, json.dumps(settings, indent=2) + "\n")
+            say("removed", "team hooks from ~/.claude/settings.json")
+        if not dry and os.path.exists(USTATE):
+            os.remove(USTATE)
+        say("kept", "~/.claude/team/projects.json, every DIR/scope.json and the boards")
+        return
+
+    conflicts = 0
+    want = user_files()
+    if a.register:
+        if not a.team_dir:
+            sys.exit("--register needs --team-dir")
+        team = os.path.abspath(os.path.expanduser(a.team_dir))
+        root = os.path.join(team, "blackboard")
+        for rel in (".blackboard/BOARD.template.md", ".blackboard/TASK.template.md"):
+            want[os.path.join(root, os.path.basename(rel))] = read(rel)
+    for path, text in want.items():
+        h = digest(text)
+        if not os.path.exists(path):
+            put(path, text)
+            say("added", path)
+        elif sha(path) == h:
+            say("ok", path)
+        elif state["files"].get(path) == sha(path):
+            if a.update:
+                put(path, text)
+                say("updated", path)
+            else:
+                say("outdated", path + "  (run with --update)")
+                continue
+        else:
+            conflicts += 1
+            say("CONFLICT", path + "  exists and differs. Merge by hand.")
+            continue
+        state["files"][path] = h
+
+    if not os.path.exists(sp) or not dry:
+        bk = os.path.join(UTEAM, "settings.backup.json")
+        if os.path.exists(sp) and not os.path.exists(bk) and not dry:
+            os.makedirs(UTEAM, exist_ok=True)
+            open(bk, "w").write(open(sp).read())
+            say("saved", bk + "  (your settings.json before the first install)")
+    hooks = settings.setdefault("hooks", {})
+    for ev, matcher in (("PreToolUse", UMATCHER), ("PostToolUse", POST_MATCHER), ("SessionStart", None), ("SubagentStart", None)):
+        lst = hooks.setdefault(ev, [])
+        ours = [e for e in lst if any(x.get("command") == UHOOK for x in e.get("hooks", []))]
+        entry = {"hooks": [{"type": "command", "command": UHOOK}]}
+        if matcher:
+            entry = dict(matcher=matcher, **entry)
+        if not ours:
+            lst.append(entry)
+        else:
+            for e in ours:
+                if matcher and e.get("matcher") != matcher:
+                    e["matcher"] = matcher
+
+    if a.register:
+        repo = os.path.abspath(os.path.expanduser(a.register))
+        r = run("git", "-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if not r or r.returncode != 0:
+            sys.exit("not a git repository: " + repo)
+        common = os.path.realpath(r.stdout.strip())
+        if os.path.realpath(team).startswith(os.path.realpath(os.path.dirname(common)) + os.sep):
+            sys.exit("--team-dir must be outside the repo")
+        regp = os.path.join(UTEAM, "projects.json")
+        reg = json.load(open(regp)) if os.path.exists(regp) else {}
+        if reg.get(common) != team:
+            reg[common] = team
+            put(regp, json.dumps(reg, indent=2, sort_keys=True) + "\n")
+            say("merged", "%s (%s -> %s)" % (regp, common, team))
+        else:
+            say("ok", regp)
+        scp = os.path.join(team, "scope.json")
+        if os.path.exists(scp):
+            say("kept", scp)
+        else:
+            scope = json.loads(read(".claude/scope.json"))
+            scope["base_branch"] = a.base or detect_base(repo)
+            put(scp, json.dumps(scope, indent=2) + "\n")
+            say("created", scp + " (fill in dirs + commands)")
+        dirs_ = settings.setdefault("permissions", {}).setdefault("additionalDirectories", [])
+        if team not in dirs_:
+            dirs_.append(team)
+
+    if json.dumps(settings, sort_keys=True) != before:
+        put(sp, json.dumps(settings, indent=2) + "\n")
+        say("merged", sp + " (team hooks%s)" % (", +" + team + " in additionalDirectories" if a.register else ""))
+    else:
+        say("ok", sp)
+    if not dry:
+        put(USTATE, json.dumps(state, indent=2, sort_keys=True) + "\n")
+    else:
+        print("\n(dry run: nothing was written)")
+    sys.exit(1 if conflicts else 0)
 
 
 if __name__ == "__main__":

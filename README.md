@@ -22,7 +22,7 @@ Built-in principles:
 | [`.blackboard/TASK.template.md`](.blackboard/TASK.template.md) | Template for one task file (Work Log, findings, test results) |
 | [`.claude/agents/`](.claude/agents) | The five roles as Claude Code agents (tool limits, role instructions) |
 | [`.claude/settings.json`](.claude/settings.json) | Registers the guard hook |
-| [`.claude/hooks/guard.py`](.claude/hooks/guard.py) | Enforces scope, approvals, and no-attribution rules before each tool call |
+| [`.claude/hooks/guard.py`](.claude/hooks/guard.py) | Enforces scope, approvals, no-attribution, and resource limits (one worker at a time, one heavy command at a time) before each tool call |
 | [`.claude/scope.json`](.claude/scope.json) | The only project-specific file: base branch, directories each role may write, test/lint/build commands |
 | [`install.py`](install.py) | Installs or updates the team in another project without overwriting your files |
 | [`.gitignore`](.gitignore) | Keeps the live board, task files, and archive out of git |
@@ -86,7 +86,7 @@ flowchart TD
     D1 -- not yet --> G["Grill 7 questions<br/><small>1 per message + decision engine</small>"]
     G --> P
     D1 -- yes --> P["2 · Plan<br/><small>Goal + 3 numeric targets · Contracts · Tasks</small>"]
-    P --> W["3 · Dispatch FE + BE (parallel)<br/><small>on a feature branch · claim → check skill triggers → do work → Work Log</small>"]
+    P --> W["3 · Dispatch FE, then BE (one worker at a time)<br/><small>on a feature branch · claim → check skill triggers → do work → Work Log</small>"]
     W --> R{"4 · Reviewer:<br/>any findings?"}
     R -- yes --> F["Fix Loop → Owner<br/><small>open → fixed → verified</small>"]
     R -- "no / all verified" --> T{"5 · Tester:<br/>all passing?"}
@@ -252,6 +252,8 @@ The team files are the same in every project. The only project-specific file is 
     python3 install.py /path/to/project --local --team-dir /path/to/_team/project
 
 `--team-dir` also moves the blackboard and the graphify output out of the repo folder into `DIR/blackboard` and `DIR/graphify-out`. The guard accepts that blackboard (`blackboard_dir` in `scope.json`), `GRAPHIFY_OUT` points graphify there, and `DIR` is added to the allowed directories in `.claude/settings.local.json`. Paths in the installed spec become absolute. A project installed earlier is migrated by rerunning the command with `--update`.
+
+Every branch gets its own board in `DIR/blackboard/<branch>` (`feature/form-validation` → `feature-form-validation`), so each worktree works on its own goal; the templates stay in `DIR/blackboard`. The guard tells every agent its board at start, denies writes to another branch's board, and `python3 .claude/hooks/guard.py --board` prints the path. Add `--shared-board` to keep one board for all branches. `--update` from the old shared layout leaves the old `DIR/blackboard/BOARD.md` in place and tells you to move it into the folder of its branch.
 
     python3 install.py /path/to/project --uninstall      # removes it again
 
