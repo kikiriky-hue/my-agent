@@ -5,11 +5,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GUARD = os.path.join(HERE, "guard.py")
 SCOPE = {"frontend_dirs": ["web"], "backend_dirs": ["api"], "test_dirs": ["tests"],
-         "migration_dirs": ["api/db/migrations"]}
+         "migration_dirs": ["api/db/migrations"], "heavy_command_lock": False}
 
 
 def run(project, role, tool, tool_input):
@@ -95,11 +96,246 @@ CASES = [
     ("orchestrator", *W(".blackboard/BOARD.md"), "allow"),
     ("orchestrator", *W(".blackboard/BOARD.template.md"), "ask"),
     ("orchestrator", *W("api/users.py"), "deny"),
+    # graphify (3g)
+    ("backend-dev", *B("graphify query 'patient registration' --budget 800"), "allow"),
+    ("frontend-dev", *B("graphify affected \"PatientService\""), "allow"),
+    ("tester", *B("graphify path A B"), "allow"),
+    ("reviewer", *B("graphify update ."), "deny"),
+    ("frontend-dev", *B("graphify update ."), "deny"),
+    ("orchestrator", *B("graphify update ."), "allow"),
+    ("orchestrator", *B("graphify claude install"), "ask"),
+    ("backend-dev", *B("graphify hook install"), "ask"),
+    ("orchestrator", *B("graphify extract . --code-only"), "ask"),
+    # resource limits (3h): long-running / background commands
+    ("frontend-dev", *B("npm test -- --watch"), "deny"),
+    ("tester", *B("npx vitest --watch"), "deny"),
+    ("frontend-dev", *B("npm run dev"), "deny"),
+    ("backend-dev", *B("nohup python3 app.py"), "deny"),
+    ("backend-dev", *B("python3 app.py &"), "deny"),
+    ("backend-dev", *B("python3 app.py && echo done"), "allow"),
+    ("backend-dev", *B("pytest -q 2>&1 | tail -5"), "allow"),
+    ("backend-dev", *B("git commit -m 'note: do not use --watch'"), "allow"),
+    ("tester", "Bash", {"command": "pytest -q", "run_in_background": True}, "deny"),
     # unknown agent / plain session: never interfered with
     ("", *B("git push --force"), "allow"),
     ("general-purpose", *W("api/users.py"), "allow"),
     ("plugin:frontend-dev", *W("api/users.py"), "deny"),
 ]
+
+
+def resource_tests():
+    """Worker slots (Agent dispatch) and the heavy-command lock. Returns (failures, count)."""
+    bad = n = 0
+
+    def check(name, got, want):
+        nonlocal bad, n
+        n += 1
+        if got != want:
+            bad += 1
+            print("FAIL resource %s want=%s got=%s" % (name, want, got))
+
+    def agent(project, event, tid, **extra):
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=project)
+        payload = {"agent_type": "orchestrator", "tool_name": "Agent", "hook_event_name": event,
+                   "tool_use_id": tid, "tool_input": dict({"subagent_type": "backend-dev"}, **extra), "cwd": project}
+        p = subprocess.run([sys.executable, GUARD], input=json.dumps(payload), capture_output=True, text=True, env=env)
+        return "deny" if p.returncode == 2 else "allow"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        project = os.path.realpath(tmp)
+        os.makedirs(os.path.join(project, ".claude"))
+        scope_path = os.path.join(project, ".claude", "scope.json")
+        with open(scope_path, "w") as f:
+            json.dump(SCOPE, f)
+        check("first worker", agent(project, "PreToolUse", "t1"), "allow")
+        check("second worker while first runs", agent(project, "PreToolUse", "t2"), "deny")
+        check("release first", agent(project, "PostToolUse", "t1"), "allow")
+        check("second worker after release", agent(project, "PreToolUse", "t2"), "allow")
+        check("background dispatch", agent(project, "PreToolUse", "t3", run_in_background=True), "deny")
+        agent(project, "PostToolUse", "t2")
+        with open(scope_path, "w") as f:
+            json.dump(dict(SCOPE, max_parallel_workers=2), f)
+        check("limit 2: first", agent(project, "PreToolUse", "a1"), "allow")
+        check("limit 2: second", agent(project, "PreToolUse", "a2"), "allow")
+        check("limit 2: third", agent(project, "PreToolUse", "a3"), "deny")
+        # heavy-command lock: a real process whose command line looks like a test runner
+        with open(scope_path, "w") as f:
+            json.dump(dict(SCOPE, heavy_command_lock=True), f)
+        fake = os.path.join(project, "jest")
+        with open(fake, "w") as f:
+            f.write("sleep 60\n")
+        check("lock free: test runs", run(project, "tester", *B("npm test")), "allow")
+        runner = subprocess.Popen(["sh", fake])
+        try:
+            time.sleep(0.3)
+            check("lock held: second test denied", run(project, "tester", *B("npm test")), "deny")
+            check("lock held: lint denied", run(project, "frontend-dev", *B("npm run lint")), "deny")
+            check("lock held: non-heavy allowed", run(project, "frontend-dev", *B("git status")), "allow")
+        finally:
+            runner.kill()
+            runner.wait()
+        with open(scope_path, "w") as f:
+            json.dump(dict(SCOPE, heavy_command_lock=False), f)
+        runner = subprocess.Popen(["sh", fake])
+        try:
+            time.sleep(0.3)
+            check("lock disabled", run(project, "tester", *B("npm test")), "allow")
+        finally:
+            runner.kill()
+            runner.wait()
+    return bad, n
+
+
+def branch_tests():
+    """blackboard_dir with {branch}: every branch (worktree) gets its own board."""
+    bad = n = 0
+
+    def check(name, got, want):
+        nonlocal bad, n
+        n += 1
+        if got != want:
+            bad += 1
+            print("FAIL branch %s: want=%r got=%r" % (name, want, got))
+
+    def hook(project, event, role):
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=project)
+        payload = {"hook_event_name": event, "agent_type": role, "cwd": project}
+        p = subprocess.run([sys.executable, GUARD], input=json.dumps(payload), capture_output=True, text=True, env=env)
+        return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"] if p.stdout.strip() else ""
+
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as team:
+        project, team = os.path.realpath(tmp), os.path.realpath(team)
+        subprocess.run(["git", "init", "-q", "-b", "feature/form-validation", project], check=True)
+        os.makedirs(os.path.join(project, ".claude"))
+        root = os.path.join(team, "blackboard")
+        with open(os.path.join(project, ".claude", "scope.json"), "w") as f:
+            json.dump(dict(SCOPE, blackboard_dir=root + "/{branch}"), f)
+        mine, other = root + "/feature-form-validation", root + "/fix-plane-backlog"
+        for role, tool, tin, want in [
+            ("orchestrator", *W(mine + "/BOARD.md"), "allow"),
+            ("orchestrator", *W(mine + "/archive/2026-12-20-x/BOARD.md"), "allow"),
+            ("backend-dev", *W(mine + "/tasks/T-01.md"), "allow"),
+            ("backend-dev", *W(mine + "/BOARD.md"), "deny"),
+            ("orchestrator", *W(other + "/BOARD.md"), "deny"),
+            ("backend-dev", *W(other + "/tasks/T-01.md"), "deny"),
+            ("orchestrator", *W(root + "/BOARD.md"), "deny"),
+            ("orchestrator", *W(root + "/BOARD.template.md"), "ask"),
+            ("tester", *W(root + "/TASK.template.md"), "deny"),
+            ("reviewer", *B("echo x >> " + mine + "/tasks/T-01.md"), "allow"),
+            ("reviewer", *B("echo x >> " + other + "/tasks/T-01.md"), "deny"),
+        ]:
+            check("%s %s" % (role, tin.get("file_path") or tin.get("command")), run(project, role, tool, tin), want)
+        ctx = hook(project, "SubagentStart", "backend-dev")
+        check("SubagentStart names this branch's board", mine in ctx and root in ctx, True)
+        check("SessionStart works without agent_type", mine in hook(project, "SessionStart", ""), True)
+        p = subprocess.run([sys.executable, GUARD, "--board"], capture_output=True, text=True,
+                           env=dict(os.environ, CLAUDE_PROJECT_DIR=project))
+        check("--board prints this branch's board", p.stdout.strip(), mine)
+        # another worktree of the same repo on another branch gets the other board
+        wt = os.path.join(tmp, "wt")
+        subprocess.run(["git", "-C", project, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", project, "worktree", "add", "-q", "-b", "fix/plane-backlog", wt], check=True)
+        os.makedirs(os.path.join(wt, ".claude"), exist_ok=True)
+        with open(os.path.join(wt, ".claude", "scope.json"), "w") as f:
+            json.dump(dict(SCOPE, blackboard_dir=root + "/{branch}"), f)
+        check("worktree writes its own board", run(wt, "orchestrator", *W(root + "/fix-plane-backlog/BOARD.md")), "allow")
+        check("worktree cannot write the first branch's board", run(wt, "orchestrator", *W(mine + "/BOARD.md")), "deny")
+        # plain board (no token): no context for plain sessions, unchanged paths
+        with open(os.path.join(project, ".claude", "scope.json"), "w") as f:
+            json.dump(SCOPE, f)
+        check("no token, plain session: no context", hook(project, "SessionStart", ""), "")
+        check("no token, role gets .blackboard", os.path.join(project, ".blackboard") in hook(project, "SubagentStart", "tester"), True)
+    return bad, n
+
+
+def user_tests():
+    """User install: nothing in the repo; registry + one board per worktree; main thread = Orchestrator once BOARD.md exists."""
+    bad = n = 0
+
+    def check(name, got, want):
+        nonlocal bad, n
+        n += 1
+        if got != want:
+            bad += 1
+            print("FAIL user %s: want=%r got=%r" % (name, want, got))
+
+    with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as tmp:
+        home, tmp = os.path.realpath(home), os.path.realpath(tmp)
+        env0 = dict(os.environ, HOME=home)
+
+        def call(project, payload, *args):
+            env = dict(env0, CLAUDE_PROJECT_DIR=project)
+            payload = dict({"cwd": project}, **payload)
+            return subprocess.run([sys.executable, GUARD] + list(args), input=json.dumps(payload),
+                                  capture_output=True, text=True, env=env)
+
+        def tool(project, role, name, tin, event="PreToolUse"):
+            p = call(project, {"agent_type": role, "tool_name": name, "tool_input": tin, "hook_event_name": event,
+                               "tool_use_id": "t-" + name})
+            if p.returncode == 2:
+                return "deny"
+            return json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"] if p.stdout.strip() else "allow"
+
+        def ctx(project, event, role=""):
+            p = call(project, {"agent_type": role, "hook_event_name": event})
+            return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"] if p.stdout.strip() else ""
+
+        def cli(project, *args):
+            p = subprocess.run([sys.executable, GUARD] + list(args), capture_output=True, text=True,
+                               env=dict(env0, CLAUDE_PROJECT_DIR=project))
+            return p.returncode, p.stdout.strip()
+
+        g = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+        repo, wt1, wt2 = os.path.join(tmp, "repo"), os.path.join(tmp, "repo-a"), os.path.join(tmp, "t3", "feature-b-1f2e")
+        subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+        subprocess.run(g + ["-C", repo, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", "fix/a", wt1], check=True)
+        subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", "feature/b", wt2], check=True)
+        team = os.path.join(tmp, "_team")
+        os.makedirs(os.path.join(team, "blackboard"))
+        os.makedirs(os.path.join(home, ".claude", "team"))
+        with open(os.path.join(home, ".claude", "team", "projects.json"), "w") as f:
+            json.dump({os.path.realpath(os.path.join(repo, ".git")): team}, f)
+        with open(os.path.join(team, "scope.json"), "w") as f:
+            json.dump(SCOPE, f)
+        bb1, bb2 = os.path.join(team, "blackboard", "repo-a"), os.path.join(team, "blackboard", "feature-b-1f2e")
+        app = {"file_path": os.path.join(wt1, "api", "x.py"), "content": "x"}
+
+        check("no board: main thread is a plain session", tool(wt1, "", "Write", app), "allow")
+        check("no board: context says plain", "plain session" in ctx(wt1, "SessionStart"), True)
+        check("nothing written into the repo", os.path.exists(os.path.join(wt1, ".claude")), False)
+        os.makedirs(bb1)
+        open(os.path.join(bb1, "BOARD.md"), "w").write("# board\n")
+        check("board: main thread may not write app code", tool(wt1, "", "Write", app), "deny")
+        check("board: main thread writes its board",
+              tool(wt1, "", "Write", {"file_path": bb1 + "/tasks/T-01.md", "content": "x"}), "allow")
+        check("board: main thread keeps its memory",
+              tool(wt1, "", "Write", {"file_path": home + "/.claude/projects/p/memory/m.md", "content": "x"}), "allow")
+        check("board: context names the Orchestrator", "Orchestrator" in ctx(wt1, "SessionStart") and bb1 in ctx(wt1, "SessionStart"), True)
+        check("board: dispatch general-purpose denied", tool(wt1, "", "Agent", {"subagent_type": "general-purpose"}), "deny")
+        check("board: dispatch backend-dev allowed", tool(wt1, "", "Agent", {"subagent_type": "backend-dev"}), "allow")
+        tool(wt1, "", "Agent", {"subagent_type": "backend-dev"}, event="PostToolUse")
+        check("T3 delegate denied", tool(wt1, "", "mcp__t3-code__delegate_task", {}), "deny")
+        check("T3 PR merge denied", tool(wt1, "backend-dev", "mcp__t3-code__pull_request_merge", {}), "deny")
+        check("T3 PR create asks", tool(wt1, "", "mcp__t3-code__pull_request_create", {}), "ask")
+        check("worker writes its task file", tool(wt1, "backend-dev", "Write", {"file_path": bb1 + "/tasks/T-01.md", "content": "x"}), "allow")
+        check("worker writes in scope", tool(wt1, "backend-dev", "Write", app), "allow")
+        check("worker cannot write another worktree's board",
+              tool(wt1, "backend-dev", "Write", {"file_path": bb2 + "/tasks/T-01.md", "content": "x"}), "deny")
+        check("subagent context names the board", bb1 in ctx(wt1, "SubagentStart", "tester"), True)
+        check("other worktree has its own (empty) board: plain",
+              tool(wt2, "", "Write", {"file_path": os.path.join(wt2, "api", "y.py"), "content": "x"}), "allow")
+        check("--board", cli(wt2, "--board"), (0, bb2))
+        check("--name-board", cli(wt2, "--name-board", "plane"), (0, os.path.join(team, "blackboard", "plane")))
+        check("name in use by a live worktree", cli(wt1, "--name-board", "plane")[0] != 0, True)
+        check("bad name", cli(wt1, "--name-board", "../x")[0] != 0, True)
+        subprocess.run(["git", "-C", repo, "worktree", "remove", "--force", wt2], check=True)
+        check("name of a removed worktree can be taken over", cli(wt1, "--name-board", "plane"), (0, os.path.join(team, "blackboard", "plane")))
+        check("renamed board has no BOARD.md: plain again", tool(wt1, "", "Write", app), "allow")
+        check("unregistered repo is never touched",
+              tool(tmp, "", "Write", {"file_path": os.path.join(tmp, "z.py"), "content": "x"}), "allow")
+    return bad, n
 
 
 def main():
@@ -121,7 +357,36 @@ def main():
         if got != "deny":
             bad += 1
             print("FAIL placeholder scope should deny, got", got)
-    total = len(CASES) + 1
+        # blackboard kept outside the repo (scope.blackboard_dir)
+        with tempfile.TemporaryDirectory() as team:
+            team = os.path.realpath(team)
+            bb = os.path.join(team, "blackboard")
+            with open(os.path.join(project, ".claude", "scope.json"), "w") as f:
+                json.dump(dict(SCOPE, blackboard_dir=bb), f)
+            ext = [
+                ("orchestrator", *W(bb + "/BOARD.md"), "allow"),
+                ("orchestrator", *W(bb + "/tasks/T-01.md"), "allow"),
+                ("orchestrator", *W(bb + "/BOARD.template.md"), "ask"),
+                ("backend-dev", *W(bb + "/tasks/T-01.md"), "allow"),
+                ("reviewer", *W(bb + "/tasks/T-01.md"), "allow"),
+                ("backend-dev", *W(bb + "/BOARD.md"), "deny"),
+                ("frontend-dev", *W(bb + "/archive/old.md"), "deny"),
+                ("backend-dev", *W(team + "/elsewhere.md"), "deny"),
+                ("reviewer", *B("echo x >> " + bb + "/tasks/T-01.md"), "allow"),
+                ("reviewer", *B("echo x > " + bb + "/BOARD.md"), "deny"),
+                ("orchestrator", *W("api/users.py"), "deny"),
+            ]
+            for role, tool, tin, want in ext:
+                got = run(project, role, tool, tin)
+                if got != want:
+                    bad += 1
+                    print("FAIL ext %-14s %-5s want=%-5s got=%-5s %s" % (role, tool, want, got, json.dumps(tin)[:90]))
+            nxt = len(ext)
+    nres = resource_tests()
+    nbr = branch_tests()
+    nus = user_tests()
+    bad += nres[0] + nbr[0] + nus[0]
+    total = len(CASES) + 1 + nxt + nres[1] + nbr[1] + nus[1]
     print("%d/%d passed" % (total - bad, total))
     sys.exit(1 if bad else 0)
 

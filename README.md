@@ -22,7 +22,7 @@ Built-in principles:
 | [`.blackboard/TASK.template.md`](.blackboard/TASK.template.md) | Template for one task file (Work Log, findings, test results) |
 | [`.claude/agents/`](.claude/agents) | The five roles as Claude Code agents (tool limits, role instructions) |
 | [`.claude/settings.json`](.claude/settings.json) | Registers the guard hook |
-| [`.claude/hooks/guard.py`](.claude/hooks/guard.py) | Enforces scope, approvals, and no-attribution rules before each tool call |
+| [`.claude/hooks/guard.py`](.claude/hooks/guard.py) | Enforces scope, approvals, no-attribution, and resource limits (one worker at a time, one heavy command at a time) before each tool call |
 | [`.claude/scope.json`](.claude/scope.json) | The only project-specific file: base branch, directories each role may write, test/lint/build commands |
 | [`install.py`](install.py) | Installs or updates the team in another project without overwriting your files |
 | [`.gitignore`](.gitignore) | Keeps the live board, task files, and archive out of git |
@@ -86,7 +86,7 @@ flowchart TD
     D1 -- not yet --> G["Grill 7 questions<br/><small>1 per message + decision engine</small>"]
     G --> P
     D1 -- yes --> P["2 · Plan<br/><small>Goal + 3 numeric targets · Contracts · Tasks</small>"]
-    P --> W["3 · Dispatch FE + BE (parallel)<br/><small>on a feature branch · claim → check skill triggers → do work → Work Log</small>"]
+    P --> W["3 · Dispatch FE, then BE (one worker at a time)<br/><small>on a feature branch · claim → check skill triggers → do work → Work Log</small>"]
     W --> R{"4 · Reviewer:<br/>any findings?"}
     R -- yes --> F["Fix Loop → Owner<br/><small>open → fixed → verified</small>"]
     R -- "no / all verified" --> T{"5 · Tester:<br/>all passing?"}
@@ -134,6 +134,20 @@ Maximum of **3 rounds** per task (review + test combined). Round 4 sets the task
 - A conflict goes to the role that owns the file: `FRONTEND_DIR` to Front-end, `BACKEND_DIR` to Back-end, `TEST_DIR` to Tester. Files outside any role go to you.
 - The fixing role only touches the conflict hunks in its own files, keeps both sides' intent, and runs its tests. Then the Tester re-runs the tests and the Reviewer re-reviews only the resolution diff.
 - `git reset --hard`, `git checkout -- <file>`, and `git push --force` are never used to make a conflict disappear.
+
+### Code graph (graphify, optional)
+
+When `graphify-out/graph.json` exists, every role queries it read-only (`query`, `explain`, `path`, `affected`) and logs one line per use. It is a hint, never evidence. Only the Orchestrator refreshes it (`graphify update .`). Each role has one rule:
+
+| Role | Uses the graph to |
+|---|---|
+| Orchestrator | find the impact of the goal before splitting it, order tasks that reach the same file |
+| Front-end | list consumers of a shared component or prop before changing it, find a component to reuse |
+| Back-end | list callers of a service or DTO before changing it, trace a request through the layers |
+| Reviewer | check the blast radius of each changed symbol and cite `file:line` for what breaks |
+| Tester | pick the regression tests that reach the changed code |
+
+The guard denies `graphify update` for the workers and asks before `graphify extract`, `install`, `hook`, or `add`. Build the graph once without an LLM: `graphify extract . --code-only`. `graphify-out/` is git-ignored (or hidden with `--local`).
 
 ### PR Review (after a PR is opened)
 
@@ -225,12 +239,25 @@ The team files are the same in every project. The only project-specific file is 
 4. Check your global gitignore with `git check-ignore -v CLAUDE.md` inside a project. If it ignores `CLAUDE.md`, commit it with `git add -f CLAUDE.md`, or teammates will not get it.
 
 **Prepare per project**
-1. Run `python3 /path/to/my-agent/install.py /path/to/project` (add `--dry-run` first to see the plan). It copies the team files, merges `.gitignore`, `CLAUDE.md`, and the hook in `.claude/settings.json`, and never overwrites your files. A file that already exists and differs, such as your own `AGENTS.md`, is reported as `CONFLICT` and left alone.
+1. Run `python3 /path/to/my-agent/install.py /path/to/project` (add `--dry-run` first to see the plan). It copies the team files, merges `.gitignore` (blackboard + `graphify-out/`), `CLAUDE.md`, and the hook in `.claude/settings.json`, and never overwrites your files. A file that already exists and differs, such as your own `AGENTS.md`, is reported as `CONFLICT` and left alone.
 2. Fill `.claude/scope.json`: `frontend_dirs`, `backend_dirs`, `test_dirs`, `migration_dirs`, and the `commands` (tests, lint, build). `base_branch` is detected. The installer lists directories it recognizes. Backend-only project: leave `frontend_dirs` empty. An unfilled scope blocks the workers.
 3. Commit the new files on a feature branch, including `.claude/team-install.json`, and open a PR as usual.
 4. Start `claude --agent orchestrator` in the project and trust the folder when asked.
 5. Check the guard once: ask the Reviewer agent to create a file under your backend directory. It must be blocked. If it is not, the agent name differs from the five role names, so check `agent_type` in the hook input.
 6. Give it a goal. For example: *"Goal: add a login page with an email + password API."*
+
+**Repo that already has its own `AGENTS.md` (a team repo):** use `--local`. Nothing in git changes. The spec goes to `.claude/rules/team.md` behind a precedence note, so the project's own `AGENTS.md` wins every clash: no standing commit approval, the project's branch base and prefixes, read the PR description before reviewing, and no `CLAUDE.md`. The hook goes to `.claude/settings.local.json`, and every file is hidden in `.git/info/exclude`.
+
+    python3 install.py /path/to/project --local --base staging --dry-run
+    python3 install.py /path/to/project --local --team-dir /path/to/_team/project
+
+`--team-dir` also moves the blackboard and the graphify output out of the repo folder into `DIR/blackboard` and `DIR/graphify-out`. The guard accepts that blackboard (`blackboard_dir` in `scope.json`), `GRAPHIFY_OUT` points graphify there, and `DIR` is added to the allowed directories in `.claude/settings.local.json`. Paths in the installed spec become absolute. A project installed earlier is migrated by rerunning the command with `--update`.
+
+Every branch gets its own board in `DIR/blackboard/<branch>` (`feature/form-validation` → `feature-form-validation`), so each worktree works on its own goal; the templates stay in `DIR/blackboard`. The guard tells every agent its board at start, denies writes to another branch's board, and `python3 .claude/hooks/guard.py --board` prints the path. Add `--shared-board` to keep one board for all branches. `--update` from the old shared layout leaves the old `DIR/blackboard/BOARD.md` in place and tells you to move it into the folder of its branch.
+
+    python3 install.py /path/to/project --uninstall      # removes it again
+
+Project skills in the target's `.claude/skills/` count as extra conditional skills. Step 3 (commit) does not apply to a local install.
 
 **Update later:** `git pull` in this repo, then `python3 install.py /path/to/project --update`. It overwrites only files you have not changed. A file you edited is reported as `CONFLICT` and left alone. `scope.json` is never touched.
 
