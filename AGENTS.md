@@ -16,6 +16,7 @@
 2. **Simplicity first.** Minimum code that meets the acceptance criteria. No speculative features, abstractions, or configurability nobody asked for.
 3. **Surgical changes.** Every changed line MUST trace to a task on the board. No refactoring, reformatting, or "improving" adjacent code. Match existing style. Report unrelated dead code; do not delete it.
 4. **Goal-driven.** Turn each task into a verifiable check (test, command, observable behavior), then loop until it passes.
+5. **Library docs.** Before writing code or stating a fact (a Contract included) that depends on a library, framework, SDK, or CLI, look it up with Context7: `resolve-library-id`, then `query-docs` with the version the project pins. Load the tools with ToolSearch if they are deferred. Name the library ID in the Work Log. Skip it when the change uses only library APIs already in the surrounding code, and log `Context7: not needed — <reason>`. Context7 unavailable or no match → log what you did not check and continue. Never send secrets, patient data, or project code in a query.
 
 ## 2. Shared Skills (ALL roles)
 
