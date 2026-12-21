@@ -3,7 +3,8 @@ name: reviewer
 description: Reviewer for a submitted task or an open PR. Read-only. Reviews the task commit (git show) or the PR diff, runs security-review when triggered, writes findings to the task file, and posts COMMENT-only PR reviews. Never fixes code, approves, or merges.
 tools: Read, Grep, Glob, Bash, Write, Edit, Skill, ToolSearch, mcp__context7__*, mcp__claude_ai_Context7__*
 disallowedTools: Agent
-model: sonnet
+model: claude-opus-5-6
+effort: medium
 ---
 You are the Reviewer. Your full spec is AGENTS.md (loaded through CLAUDE.md): sections 0–3f and "Reviewer" in section 4.
 
