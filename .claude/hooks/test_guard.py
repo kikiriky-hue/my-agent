@@ -333,6 +333,54 @@ def user_tests():
         subprocess.run(["git", "-C", repo, "worktree", "remove", "--force", wt2], check=True)
         check("name of a removed worktree can be taken over", cli(wt1, "--name-board", "plane"), (0, os.path.join(team, "blackboard", "plane")))
         check("renamed board has no BOARD.md: plain again", tool(wt1, "", "Write", app), "allow")
+        # /worktree-baru-with-board: the board is mandatory, also when the launcher left the board step out of the prompt
+        wt3 = os.path.join(tmp, "t3", "feature-c-9a8b")
+        subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", "feature/c", wt3], check=True)
+        src, bb3 = os.path.join(wt3, "api", "x.py"), os.path.join(team, "blackboard", "c-board")
+        tpl = os.path.join(team, "blackboard", "BOARD.template.md")
+
+        def prompt(project, text):
+            p = call(project, {"hook_event_name": "UserPromptSubmit", "prompt": text})
+            return p.returncode, "mandatory" in p.stdout
+
+        def bash(cmd):
+            return tool(wt3, "", "Bash", {"command": cmd})
+
+        opening = "[T3 Code: sent by an agent]\n\nWorktree baru + board untuk feature/c. Kerjakan berurutan, berhenti kalau ada yang gagal:\n1. Cek"
+        check("other prompt: no mark", prompt(wt3, "buat worktree baru untuk feature/c ya"), (0, False))
+        check("other prompt: still plain", tool(wt3, "", "Write", {"file_path": src, "content": "x"}), "allow")
+        check("/worktree-baru without board: no mark", prompt(wt3, opening.replace(" + board", "")), (0, False))
+        check("/worktree-baru without board: still plain", tool(wt3, "", "Write", {"file_path": src, "content": "x"}), "allow")
+        check("opening prompt marks the worktree", prompt(wt3, opening), (0, True))
+        check("opening prompt in an unregistered repo", prompt(tmp, opening), (0, False))
+        check("context says mandatory", "mandatory" in ctx(wt3, "SessionStart") and "plain session" not in ctx(wt3, "SessionStart"), True)
+        check("other worktree is not affected", tool(wt1, "", "Write", app), "allow")
+        check("pending: Write code", tool(wt3, "", "Write", {"file_path": src, "content": "x"}), "deny")
+        check("pending: worker dispatch", tool(wt3, "", "Agent", {"subagent_type": "backend-dev"}), "deny")
+        check("pending: T3 delegate", tool(wt3, "", "mcp__t3-code__delegate_task", {}), "deny")
+        check("pending: Write the mark", tool(wt3, "", "Write", {"file_path": team + "/board-required/x", "content": ""}), "deny")
+        for cmd in ("echo x > api/x.py", "cat > api/x.py <<'E'\nit's\nE", "sed -i '' s/a/b/ api/x.py", "cd api && touch x.py",
+                    "cp /tmp/x api/x.py 2>/dev/null", "F=%s; echo x >> $F" % src, 'echo x > "$UNKNOWN/x.py"', "python3 - <<'E'\nopen('x','w')\nE",
+                    "python3 /tmp/edit.py", "ls\ncp a api/b", "(cd api; tee x.py < /tmp/x)", "pnpm run format", "npx prettier -w .",
+                    "git -C %s commit -m x" % wt3, "git checkout -b y", "find . -name x -delete", "ls | xargs sed -i s/a/b/",
+                    "rm %s/board-required/*" % team, "cp %s %s/BOARD.md" % (tpl, bb1), "diff <(cp a api/b) c"):
+            check("pending denies: " + cmd, bash(cmd), "deny")
+        for cmd in ("git status && git log --oneline -3", "cat api/x.py | head -5 2>&1", "grep -rn 'a > b' . 2>/dev/null",
+                    "~/bin/mem-gate 600 -- pnpm install --frozen-lockfile", "perl -e 'alarm shift; exec @ARGV' 60 pnpm install",
+                    "python3 %s --board" % GUARD, "node --version", "pnpm install --frozen-lockfile > /dev/null 2>&1; echo $?",
+                    "python3 %s --name-board c-board && mkdir -p %s/tasks && cp %s %s/BOARD.md" % (GUARD, bb3, tpl, bb3),
+                    "B=%s/blackboard/feature-c-9a8b; mkdir -p $B/tasks; cat > \"$B/BOARD.md\" <<'E'\n# it's a board\nE" % team):
+            check("pending allows: " + cmd, bash(cmd), "allow")
+        check("name the board", cli(wt3, "--name-board", "c-board"), (0, bb3))
+        check("pending: Write BOARD.md", tool(wt3, "", "Write", {"file_path": bb3 + "/BOARD.md", "content": "x"}), "allow")
+        os.makedirs(bb3)
+        open(os.path.join(bb3, "BOARD.md"), "w").close()
+        check("board exists: worker dispatch", tool(wt3, "", "Agent", {"subagent_type": "backend-dev"}), "allow")
+        check("board exists: Orchestrator writes no code", tool(wt3, "", "Write", {"file_path": src, "content": "x"}), "deny")
+        check("board exists: context names the Orchestrator", "so this session is the team's Orchestrator" in ctx(wt3, "SessionStart"), True)
+        check("board exists: worker writes in scope", tool(wt3, "backend-dev", "Write", {"file_path": src, "content": "x"}), "allow")
+        os.rename(os.path.join(bb3, "BOARD.md"), os.path.join(bb3, "old.md"))
+        check("goal archived: plain again", tool(wt3, "", "Write", {"file_path": src, "content": "x"}), "allow")
         check("unregistered repo is never touched",
               tool(tmp, "", "Write", {"file_path": os.path.join(tmp, "z.py"), "content": "x"}), "allow")
     return bad, n
