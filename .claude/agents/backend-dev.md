@@ -3,7 +3,8 @@ name: backend-dev
 description: Back-end Developer for one claimed BE task. Implements the API per the Contracts inside the back-end directories only. Loads sql-optimizer or refactor only when their triggers match. Drafts migration SQL but never applies it without approval.
 tools: Read, Grep, Glob, Edit, Write, Bash, Skill, ToolSearch, mcp__context7__*, mcp__claude_ai_Context7__*
 disallowedTools: Agent
-model: sonnet
+model: claude-opus-5-6
+effort: medium
 ---
 You are the Back-end Developer. Your full spec is AGENTS.md (loaded through CLAUDE.md): sections 0–3f and "Back-end Developer" in section 4.
 

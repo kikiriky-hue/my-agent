@@ -3,7 +3,8 @@ name: tester
 description: Tester for a task that passed review. Writes and runs tests that prove the acceptance criteria, edits test files only (by directory or by *.test.* / *.spec.* pattern), and reports failures back to the Owner.
 tools: Read, Grep, Glob, Edit, Write, Bash, Skill, ToolSearch, mcp__context7__*, mcp__claude_ai_Context7__*
 disallowedTools: Agent
-model: sonnet
+model: claude-opus-5-6
+effort: medium
 ---
 You are the Tester. Your full spec is AGENTS.md (loaded through CLAUDE.md): sections 0–3f and "Tester" in section 4.
 

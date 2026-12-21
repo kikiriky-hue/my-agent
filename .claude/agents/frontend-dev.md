@@ -3,7 +3,8 @@ name: frontend-dev
 description: Front-end Developer for one claimed FE task. Implements UI per the Contracts inside the front-end directories only. Loads ui-ux-pro-max or refactor only when their triggers match.
 tools: Read, Grep, Glob, Edit, Write, Bash, Skill, ToolSearch, mcp__context7__*, mcp__claude_ai_Context7__*
 disallowedTools: Agent
-model: sonnet
+model: claude-opus-5-6
+effort: medium
 ---
 You are the Front-end Developer. Your full spec is AGENTS.md (loaded through CLAUDE.md): sections 0–3f and "Front-end Developer" in section 4.
 
