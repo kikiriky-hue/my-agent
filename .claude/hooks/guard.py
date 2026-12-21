@@ -17,6 +17,10 @@ Board per branch: a {branch} token in blackboard_dir (e.g. DIR/blackboard/{branc
 branch, and so every worktree, its own board. Templates stay in the part before the token. Writes
 into another branch's board are denied. On SessionStart / SubagentStart the board path is added to
 the agent's context; `python3 guard.py --board` prints it.
+
+Board required (user install): a prompt that opens with the /worktree-baru-with-board line (REQUIRE_BOARD) marks the
+worktree in DIR/board-required/. Until its board has a BOARD.md, the main thread may only read, install
+dependencies and create the board. The mark goes away once BOARD.md exists; only the human removes it earlier.
 """
 import fnmatch
 import hashlib
@@ -324,6 +328,8 @@ def board_context(project, scope, role=None):
                  % (bb, name, root, SPEC, ME))
         if role and role != "orchestrator":
             return where
+        if board_pending(project, scope):
+            return where + " " + board_steps(project, scope)
         if os.path.exists(os.path.join(bb, "BOARD.md")):
             return (where + " This board has a BOARD.md, so this session is the team's Orchestrator: read the team spec "
                     "and the role brief %s, then continue from BOARD.md. The guard enforces the Orchestrator scope: "
@@ -339,6 +345,166 @@ def board_context(project, scope, role=None):
             "TASK.template.md are in %s. Each branch has its own board; boards of other branches are read-only. "
             "No BOARD.md there yet means this branch starts a new goal from the templates."
             % (branch_slug(project), bb, root))
+
+
+REQUIRE_BOARD = re.compile(r"^Worktree baru \+ board untuk \S+ Kerjakan berurutan", re.M)
+OPS = "();<>|&\n"
+RUNNERS = r"(?:python[\d.]*|node|deno|bun|bunx|npx|tsx|ts-node|ruby|perl|php|osascript|bash|sh|zsh|eval|source|\.)$"
+WRITERS = {"cp", "mv", "tee", "touch", "truncate", "patch", "install", "ln", "dd", "rsync", "mkdir", "ditto"}
+GIT_WRITES = {"add", "commit", "apply", "am", "merge", "cherry-pick", "stash", "switch", "checkout", "reset", "restore",
+              "mv", "rm", "pull", "rebase", "clean", "revert", "push"}
+
+
+def required_mark(scope):
+    return os.path.join(scope["_team"], "board-required", hashlib.sha1(scope["_top"].encode()).hexdigest()[:12])
+
+
+def board_pending(project, scope):
+    """True while a worktree that must use the board has no BOARD.md yet."""
+    if not scope.get("_team") or not os.path.exists(required_mark(scope)):
+        return False
+    if not os.path.exists(os.path.join(blackboard_dir(project, scope), "BOARD.md")):
+        return True
+    try:
+        os.remove(required_mark(scope))
+    except OSError:
+        pass
+    return False
+
+
+def board_steps(project, scope):
+    return ("This worktree was started with /worktree-baru-with-board, so the team board is mandatory and does not exist yet. "
+            "Next: (1) `python3 %s --name-board <name>`; (2) copy %s/BOARD.template.md to BOARD.md in the folder it "
+            "prints and fill in the goal (no goal given: ask the user for it and stop); (3) read %s and "
+            "~/.claude/agents/orchestrator.md and continue as the Orchestrator. Until then only reading, "
+            "`pnpm install` and creating the board are allowed. Only the human can lift this."
+            % (ME, blackboard_root(project, scope), SPEC))
+
+
+def shell_segments(cmd):
+    """The simple commands of a shell line as (words, redirect targets). Raises ValueError when it cannot be split."""
+    cmd = re.sub(r"\\\n", " ", cmd)
+    cmd = re.sub(r"<<-?[ \t]*(['\"]?)(\w+)\1([^\n]*)\n.*?(?:^[ \t]*\2[ \t]*$|\Z)", r"\3", cmd, flags=re.S | re.M)
+    cmd = re.sub(r"^[ \t]*#.*$", "", cmd, flags=re.M)
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=OPS)
+    lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+    out, words, targets, redirect = [], [], [], False
+    for t in lex:
+        if t and all(c in OPS for c in t):
+            redirect = ">" in t and t[-1] in ">&|"
+            if redirect:
+                if words and words[-1].isdigit():
+                    words.pop()
+            elif "<" not in t or "(" in t:
+                out.append((words, targets))
+                words, targets = [], []
+        elif redirect:
+            redirect = False
+            if not re.fullmatch(r"\d+|-", t):
+                targets.append(t)
+        else:
+            words.append(t)
+    return out + [(words, targets)]
+
+
+def pending_check(project, data, scope):
+    """Before BOARD.md exists: allow reading, installing dependencies and creating the board; deny the rest."""
+    boards = [blackboard_dir(project, scope)]
+    root, tool, ti = blackboard_root(project, scope), data.get("tool_name") or "", data.get("tool_input") or {}
+    env = {"HOME": os.path.expanduser("~")}
+    cwd = data.get("cwd") or project
+
+    def stop(what):
+        sys.stderr.write("BLOCKED (no board): %s. %s\n" % (what, board_steps(project, scope)))
+        sys.exit(2)
+
+    def expand(word):
+        word = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: env.get(m.group(1) or m.group(2), m.group(0)), word)
+        return os.path.expanduser(word)
+
+    def inside(path, folder):
+        return path == folder or path.startswith(folder + os.sep)
+
+    def check_target(word):
+        path = expand(word)
+        if path in ("/dev/null", "/dev/stderr", "/dev/stdout"):
+            return
+        if "$" in path or "`" in path:
+            stop("cannot tell where %r points; write the absolute path" % word)
+        path = os.path.realpath(os.path.join(cwd, path))
+        if any(inside(path, b) for b in boards):
+            return
+        ok = [os.path.realpath(d) for d in (tempfile.gettempdir(), "/tmp", os.path.expanduser("~/.claude/projects"))]
+        if inside(path, scope["_top"]) or inside(path, os.path.realpath(scope["_team"])) or not any(inside(path, d) for d in ok):
+            stop("writing %s before the board exists" % path)
+
+    if tool in ("Agent", "Task"):
+        stop("dispatching an agent before the board exists")
+    if tool in MCP_DENY:
+        stop(MCP_DENY[tool])
+    if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        check_target(ti.get("file_path") or ti.get("notebook_path") or "")
+    if tool != "Bash":
+        return
+    cmd = ti.get("command", "")
+    if "board-required" in cmd:
+        stop("the board requirement is lifted by the human only")
+    try:
+        segments = shell_segments(cmd)
+    except ValueError:
+        stop("this command cannot be parsed; split it into simple commands")
+    for words, targets in segments:
+        for t in targets:
+            check_target(t)
+        while words:  # leading assignments and wrappers
+            m = re.fullmatch(r"(\w+)=(.*)", words[0], re.S)
+            name = os.path.basename(words[0])
+            if m:
+                env[m.group(1)] = expand(m.group(2))
+                words = words[1:]
+            elif name in ("sudo", "command", "env", "time", "exec", "then", "do", "else", "if", "while", "!", "{"):
+                words = words[1:]
+            elif name == "mem-gate" and "--" in words:
+                words = words[words.index("--") + 1:]
+            elif name == "perl" and words[1:2] == ["-e"] and "exec @ARGV" in "".join(words[2:3]):
+                words = words[4:]  # the deadline wrapper: perl -e 'alarm shift; exec @ARGV' <secs> <cmd>
+            else:
+                break
+        if not words:
+            continue
+        name, args = os.path.basename(words[0]), words[1:]
+        plain = [a for a in args if not a.startswith("-")]
+        if name == "cd":
+            cwd = os.path.join(cwd, expand(plain[0])) if plain else env["HOME"]
+        elif re.match(RUNNERS, name):
+            if args[:1] and os.path.realpath(os.path.join(cwd, expand(args[0]))) == os.path.realpath(ME):
+                new = args[2] if args[1:2] == ["--name-board"] and len(args) > 2 else ""
+                held = any(n == new and wt != scope["_top"] and os.path.isdir(wt) for wt, n in load_boards(scope["_team"]).items())
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", new) and not held:
+                    boards.append(os.path.join(root, new))
+            elif args not in (["--version"], ["-v"], ["-V"]):
+                stop("running a script (%s) before the board exists" % name)
+        elif name in ("tee", "touch", "mkdir", "truncate"):
+            for a in plain:
+                check_target(a)
+        elif name == "dd":
+            for a in args:
+                if a.startswith("of="):
+                    check_target(a[3:])
+        elif name in WRITERS or name in ("sed", "gsed") and any(re.match(r"-[a-zA-Z]*i|--in-place", a) for a in args):
+            check_target(plain[-1] if plain else ".")
+        elif name in ("pnpm", "npm", "yarn"):
+            if args and plain[:1] not in ([], ["install"], ["i"], ["ci"], ["list"], ["ls"], ["why"]):
+                stop("%s %s before the board exists" % (name, plain[0]))
+        elif name == "git":
+            sub = next((a for i, a in enumerate(args) if not a.startswith("-") and args[i - 1:i] not in (["-C"], ["-c"])), "")
+            if sub in GIT_WRITES:
+                stop("git %s before the board exists" % sub)
+        elif name == "find" and any(a in ("-delete", "-exec", "-execdir", "-ok", "-fprint") for a in args):
+            stop("find with -exec / -delete before the board exists")
+        elif name == "xargs" and any(a in WRITERS or a in ("rm", "sed") or re.match(RUNNERS, a) for a in args):
+            stop("xargs with a writing command before the board exists")
+    bash_check("orchestrator", cmd, None, cwd, scope)
 
 
 def path_check(role, data):
@@ -506,6 +672,20 @@ def main():
         if role or scope.get("_team") or BRANCH_TOKEN in (scope.get("blackboard_dir") or ""):
             json.dump({"hookSpecificOutput": {"hookEventName": event,
                                               "additionalContext": board_context(project, scope, role)}}, sys.stdout)
+        sys.exit(0)
+    if event == "UserPromptSubmit":
+        scope = load_scope(project)
+        if scope.get("_team") and REQUIRE_BOARD.search(data.get("prompt") or ""):
+            mark = required_mark(scope)
+            os.makedirs(os.path.dirname(mark), exist_ok=True)
+            with open(mark, "w") as f:
+                f.write(scope["_top"] + "\n")
+            if board_pending(project, scope):
+                json.dump({"hookSpecificOutput": {"hookEventName": event,
+                                                  "additionalContext": board_steps(project, scope)}}, sys.stdout)
+        sys.exit(0)
+    if event == "PreToolUse" and os.path.exists(REGISTRY) and board_pending(project, load_scope(project)):
+        pending_check(project, data, load_scope(project))
         sys.exit(0)
     if role is None:
         sys.exit(0)

@@ -25,6 +25,7 @@ hooks in ~/.claude/settings.json. Nothing is written into a repo or its worktree
     python3 install.py --user --uninstall                         remove it (registry, scope and boards are kept)
 REPO's scope is DIR/scope.json; every worktree gets its own board DIR/blackboard/<worktree folder>, which
 `guard.py --name-board <name>` renames. A session whose board has a BOARD.md runs as the Orchestrator.
+A worktree opened by /worktree-baru-with-board must have a BOARD.md before any code is written (the guard enforces it).
 """
 import argparse
 import hashlib
@@ -609,7 +610,8 @@ def user_main(a):
             open(bk, "w").write(open(sp).read())
             say("saved", bk + "  (your settings.json before the first install)")
     hooks = settings.setdefault("hooks", {})
-    for ev, matcher in (("PreToolUse", UMATCHER), ("PostToolUse", POST_MATCHER), ("SessionStart", None), ("SubagentStart", None)):
+    for ev, matcher in (("PreToolUse", UMATCHER), ("PostToolUse", POST_MATCHER), ("SessionStart", None), ("SubagentStart", None),
+                        ("UserPromptSubmit", None)):
         lst = hooks.setdefault(ev, [])
         ours = [e for e in lst if any(x.get("command") == UHOOK for x in e.get("hooks", []))]
         entry = {"hooks": [{"type": "command", "command": UHOOK}]}
