@@ -22,7 +22,7 @@ Built-in principles:
 | [`.blackboard/TASK.template.md`](.blackboard/TASK.template.md) | Template for one task file (Work Log, findings, test results) |
 | [`.claude/agents/`](.claude/agents) | The five roles as Claude Code agents (tool limits, role instructions) |
 | [`.claude/settings.json`](.claude/settings.json) | Registers the guard hook |
-| [`.claude/hooks/guard.py`](.claude/hooks/guard.py) | Enforces scope, approvals, no-attribution, and resource limits (one worker at a time, one heavy command at a time) before each tool call |
+| [`.claude/hooks/guard.py`](.claude/hooks/guard.py) | Enforces scope, approvals, no-attribution, and resource limits (one worker at a time, extra heavy commands only when `mem-gate` reports enough memory) before each tool call |
 | [`.claude/scope.json`](.claude/scope.json) | The only project-specific file: base branch, directories each role may write, test/lint/build commands |
 | [`install.py`](install.py) | Installs or updates the team in another project without overwriting your files |
 | [`.gitignore`](.gitignore) | Keeps the live board, task files, and archive out of git |
