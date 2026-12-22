@@ -158,6 +158,7 @@ def resource_tests():
         check("limit 2: first", agent(project, "PreToolUse", "a1"), "allow")
         check("limit 2: second", agent(project, "PreToolUse", "a2"), "allow")
         check("limit 2: third", agent(project, "PreToolUse", "a3"), "deny")
+        os.environ["MEM_GATE"] = "/nonexistent"  # results must not depend on this machine's memory
         # heavy-command lock: a real process whose command line looks like a test runner
         with open(scope_path, "w") as f:
             json.dump(dict(SCOPE, heavy_command_lock=True), f)
@@ -171,6 +172,19 @@ def resource_tests():
             check("lock held: second test denied", run(project, "tester", *B("npm test")), "deny")
             check("lock held: lint denied", run(project, "frontend-dev", *B("npm run lint")), "deny")
             check("lock held: non-heavy allowed", run(project, "frontend-dev", *B("git status")), "allow")
+            check("lock held, no mem-gate: gated command denied",
+                  run(project, "tester", *B("~/bin/mem-gate 600 -- npm test")), "deny")
+            # with mem-gate: its --probe decides, and a gated command waits by itself
+            gate = os.path.join(project, "mem-gate")
+            os.environ["MEM_GATE"] = gate
+            for code, cmd, want in [(0, "npm test", "allow"), (1, "npm test", "deny"),
+                                    (1, "~/bin/mem-gate 600 -- npm test", "allow"),
+                                    (1, "npm test -- mem-gate", "deny")]:
+                with open(gate, "w") as f:
+                    f.write("#!/bin/sh\nexit %d\n" % code)
+                os.chmod(gate, 0o755)
+                check("lock held, probe exit %d: %s" % (code, cmd), run(project, "tester", *B(cmd)), want)
+            os.environ["MEM_GATE"] = "/nonexistent"
         finally:
             runner.kill()
             runner.wait()

@@ -10,7 +10,9 @@ Bash checks are best-effort hardening, not a sandbox.
 
 Resource limits (AGENTS.md 3h), keys in .claude/scope.json:
   max_parallel_workers (default 1)   Agent dispatches allowed at once; extra ones are denied
-  heavy_command_lock   (default true) a build/test/typecheck is denied while another one runs
+  heavy_command_lock   (default true) while a build/test/typecheck runs, another one is denied, unless
+                       ~/bin/mem-gate is installed and says there is memory for it (MAX_HEAVY_JOBS);
+                       a command that already runs through mem-gate waits for its own slot and is allowed
 Background Agent/Bash calls, watch mode, dev servers, nohup and trailing & are always denied.
 
 Board per branch: a {branch} token in blackboard_dir (e.g. DIR/blackboard/{branch}) gives every
@@ -44,6 +46,7 @@ MANIFESTS = {
 }
 INFRA_GLOBS = [".github/*", ".gitlab-ci.yml", "Jenkinsfile", "Dockerfile*", "docker-compose*",
                ".env*", "*.tf", "k8s/*", "helm/*", "terraform/*"]
+MEM_GATE = os.environ.get("MEM_GATE") or os.path.expanduser("~/bin/mem-gate")  # optional, per machine
 SLOT_TTL = 1800  # seconds; a slot older than this is treated as left over from a crash
 HEAVY = [
     r"(?:^|[/\s])(?:jest|vitest|pytest|mocha|playwright|cypress|tsc|webpack|rollup|turbo|nx|gradle|gradlew|mvn)(?:\s|$)",
@@ -90,6 +93,18 @@ def heavy_running():
     return False
 
 
+def room_for_heavy(plain):
+    """True if one more heavy command may start next to the running one. No mem-gate on this machine: never."""
+    if not os.access(MEM_GATE, os.X_OK):
+        return False
+    if re.search(r"(?:^|[/\s])mem-gate\s+(?:\d+\s+)?--\s", plain):
+        return True  # mem-gate itself waits for the slot
+    try:
+        return subprocess.run([MEM_GATE, "--probe"], capture_output=True, timeout=15).returncode == 0
+    except Exception:
+        return False
+
+
 def bash_check(role, cmd, tasks_dir=None, cwd=None, limits=None):
     plain = blank_quotes(cmd)
     limits = limits or {}
@@ -124,9 +139,10 @@ def bash_check(role, cmd, tasks_dir=None, cwd=None, limits=None):
 
     if any(has(p) for p in LONG_RUNNING):
         deny(role, "watch mode, dev servers, nohup and background (&) commands are not allowed; run one-shot commands in the foreground (3h)")
-    if limits.get("heavy_command_lock", True) and any(has(p) for p in HEAVY) and heavy_running():
-        sys.stderr.write("BLOCKED (%s): another build/test/typecheck is already running on this machine (3h). "
-                         "Do not start a second one. Wait for it to finish (run `sleep 30` and retry), "
+    if limits.get("heavy_command_lock", True) and any(has(p) for p in HEAVY) and heavy_running() \
+            and not room_for_heavy(plain):
+        sys.stderr.write("BLOCKED (%s): another build/test/typecheck is already running on this machine and there is "
+                         "no room for one more (3h). Do not start it now. Wait for it to finish (run `sleep 30` and retry), "
                          "or write it to `## Open Questions` and stop.\n" % role)
         sys.exit(2)
 
